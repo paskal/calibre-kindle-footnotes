@@ -1,0 +1,79 @@
+# Kindle Pop-up Footnotes
+
+A [calibre](https://calibre-ebook.com) plugin that adds footnote markup to EPUB and AZW3 books and reshapes the notes it recognises, so that a Kindle shows them as pop-ups.
+
+It does two things. It marks references and notes with the EPUB 3 footnote markup (`epub:type="noteref"` and `epub:type="footnote"`), which calibre's own conversion does not add. And it reshapes each note the way Amazon's [Kindle Publishing Guidelines](https://kindlegen.s3.amazonaws.com/AmazonKindlePublishingGuidelines.pdf) (section 11.3.12) show it: the note starts with its number, which links back to the reference.
+
+The second part matters for books copied to a Kindle over USB. Tested on a Kindle with calibre-made MOBI and AZW3 files, the device ignores the footnote markup and shows a note from its target up to the next link. A "Back" link at the end of a note, or a number heading before the next note, then leaks into the pop-up; a note that starts with its number link does not.
+
+## What it does
+
+The plugin runs on every EPUB or AZW3 file added to the library, and on the final file of every conversion to EPUB or AZW3. That includes the conversion calibre performs before emailing a book. For each book it:
+
+- marks each recognised reference as `noteref` and each note as `footnote`, turning the note's block into an `<aside>` (a note that is a list item stays an `<li>`);
+- upgrades an EPUB 2 book to EPUB 3 with calibre's own upgrade code, keeping the NCX table of contents;
+- folds a heading containing only the note's number into the note, removes short back links at the end of the note (such as "Back" or "Вернуться"), and starts the note with its number as a link back when it does not already start with one;
+- leaves the file untouched when there is nothing to mark or reshape.
+
+It recognises three ways of writing footnotes:
+
+- **Two-way links.** The reference links to the note and the note links back to it, also when the back link points at a wrapper around the reference or an empty anchor just before it, as in calibre's conversion of old MOBI 6 files. The reference is identified by marker text (such as `1`, `[12]`, `(3)`, `¹`, `*` or `iv`), superscript markup or a `noteref` type; a reference without superscript markup must also sit in running text. Contributors can find the rules for telling the reference from the note's label in `find_pairs()` in `plugin/footnotes.py`.
+- **Definition lists.** Notes written as `<dl><dt>[1]</dt><dd>text</dd>…</dl>`, as in some technical books. A list is converted only when every `<dt>` in it is a note; each `<dt>` and the `<dd>` elements after it become one note. This also covers calibre's conversion of Word documents, which writes each footnote as a list of its own.
+- **calibre's FB2 conversion.** calibre converts FB2 notes to one-way links that carry the note text in a `title` attribute, with each note as a heading followed by paragraphs. The paragraphs are wrapped into the note. Such a link counts as a note only when its text is a superscript inside the link, which is how calibre writes FB2 links typed as notes (`type="note"`). Untyped FB2 notes may be missed, and untyped cross-references with superscript text inside the link may be mistaken for notes.
+
+Other ways of writing footnotes are not recognised, and unusual layouts can be misread. A note ending with a short link back to its reference can lose the linked words, even when they form part of a sentence. A note labelled `iv.` or `A.` loses its text if the entire text is a link back to its reference. A reference labelled `1.2` becomes `12`. A note number already in superscript is repeated. The tests cover the shapes above, including real calibre conversions of FB2, Word, old MOBI, HTML and Markdown books.
+
+Some links are left alone:
+
+- links recognised as contents or index entries, and ordinary word links without superscript or `noteref` markup;
+- notes in table cells, and blocks that hold several recognised notes at once;
+- notes longer than 6,000 characters;
+- one-way links without a matching `title`, such as cross-references and index entries.
+
+## Installation
+
+Download `kindle-popup-footnotes.zip` from the [latest release](https://github.com/paskal/calibre-kindle-footnotes/releases/latest). In calibre, open Preferences, then Plugins, and choose "Load plugin from file". From the command line:
+
+```sh
+calibre-customize -a kindle-popup-footnotes.zip
+```
+
+Restart calibre afterwards. To remove the plugin:
+
+```sh
+calibre-customize -r "Kindle Pop-up Footnotes"
+```
+
+The plugin requires calibre 7 or later and is tested with calibre 9.19.
+
+## Books already in the library
+
+The plugin only processes books when they are added or converted. To fix a book that is already in the library, extract `footnotes.py` from the release zip, or use `plugin/footnotes.py` in this repository, and give its full path in the commands below. Run it with calibre's Python. Then put the result back into the library with the calibre GUI closed:
+
+```sh
+calibre-debug -e footnotes.py -- survey BOOK.epub
+calibre-debug -e footnotes.py -- fix BOOK.epub FIXED.epub && calibredb add_format BOOK_ID FIXED.epub
+```
+
+`survey` reports what would be marked. `fix` refuses to overwrite an existing file and exits with status 3 when there is nothing to mark, so `add_format` runs only when a fixed copy was written. `fixall OUTDIR BOOK.epub …` writes a fixed copy of each book that needs one into the existing directory `OUTDIR`, and exits with status 1 if any book failed.
+
+## MOBI
+
+The plugin does not process MOBI files: calibre has no way to edit them in place. Use AZW3 instead. A MOBI file made with `--mobi-file-type both` holds the same KF8 content as AZW3, plus an older MOBI 6 copy, so converting an EPUB the plugin has already fixed gives a MOBI whose KF8 part keeps the markup.
+
+On a Kindle, replacing an old MOBI 6 file with one that has a KF8 part may reset the reading position, because the device keeps separate reading data for the two formats.
+
+## Development
+
+The tests build small synthetic books, so they need no real e-books:
+
+```sh
+calibre-debug -e tests/test_footnotes.py   # unit tests of note detection and the command line
+tests/test_plugin.sh                       # installs the plugin into a throwaway configuration
+```
+
+`tests/test_plugin.sh` expects calibre's command line tools on `PATH`. On macOS, run `CALIBRE_BIN=/Applications/calibre.app/Contents/MacOS/ tests/test_plugin.sh`, and run the unit tests with `/Applications/calibre.app/Contents/MacOS/calibre-debug -e tests/test_footnotes.py`. `calibredb` refuses to run while the calibre GUI is open, so close it before running the script. `./build.sh` writes the plugin zip to `dist/`.
+
+## Licence
+
+GPL v3, like calibre itself. See [LICENSE](LICENSE).

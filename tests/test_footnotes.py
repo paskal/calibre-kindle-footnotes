@@ -1,0 +1,1730 @@
+# Copyright (C) 2026 Dmitry Verkhoturov
+# SPDX-License-Identifier: GPL-3.0-only
+"""Tests for footnotes.py on small synthetic books.
+
+Run with calibre's Python: calibre-debug -e tests/test_footnotes.py
+"""
+import contextlib
+import io
+import itertools
+import collections
+import os
+import re
+import sys
+import tempfile
+import unittest
+import zipfile
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'plugin'))
+
+import footnotes  # noqa: E402
+
+XHTML = '''<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>t</title></head><body>%s</body></html>'''
+
+OPF = '''<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:title>Test</dc:title><dc:language>en</dc:language><dc:identifier id="uid">test-book</dc:identifier>
+</metadata>
+<manifest><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>%s</manifest>
+<spine toc="ncx">%s</spine>
+</package>'''
+
+NCX = '''<?xml version="1.0" encoding="utf-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+<head><meta name="dtb:uid" content="test-book"/></head><docTitle><text>Test</text></docTitle>
+<navMap>%s</navMap></ncx>'''
+
+NAV_POINT = '<navPoint id="p%d" playOrder="%d"><navLabel><text>%s</text></navLabel><content src="%s"/></navPoint>'
+
+CONTAINER = '''<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>'''
+
+
+def make_epub(path, docs, toc=None, nav=None):
+    """docs: list of (file name, body markup) in spine order; toc: list of (label, src), default the first
+    file; nav: the name of a document to declare as the EPUB 3 navigation document."""
+    toc = toc or [('Start', docs[0][0])]
+    points = ''.join(NAV_POINT % (i, i, label, src) for i, (label, src) in enumerate(toc, 1))
+    items = ''.join('<item id="d%d" href="%s" media-type="application/xhtml+xml"%s/>'
+                    % (i, n, ' properties="nav"' if n == nav else '') for i, (n, _) in enumerate(docs))
+    spine = ''.join('<itemref idref="d%d"/>' % i for i in range(len(docs)))
+    with zipfile.ZipFile(path, 'w') as z:
+        z.writestr('mimetype', 'application/epub+zip', compress_type=zipfile.ZIP_STORED)
+        z.writestr('META-INF/container.xml', CONTAINER)
+        opf = OPF % (items, spine)
+        z.writestr('content.opf', opf.replace('version="2.0"', 'version="3.0"') if nav else opf)
+        z.writestr('toc.ncx', NCX % points)
+        for name, body in docs:
+            z.writestr(name, XHTML % body)
+
+
+def read_docs(path):
+    with zipfile.ZipFile(path) as z:
+        docs = {n: z.read(n).decode('utf-8') for n in z.namelist() if n.endswith('.html')}
+        opf = z.read('content.opf').decode('utf-8')
+    return docs, opf
+
+
+def count(pattern, docs):
+    return sum(len(re.findall(pattern, t)) for t in docs.values())
+
+
+NOTEREF = r'epub:type="noteref"'
+FOOTNOTE = r'<aside[^>]*epub:type="footnote"'
+
+TWO_WAY = [
+    ('text.html', '<p>Body<a id="r1" href="notes.html#n1"><sup>[1]</sup></a> and more'
+                  '<a id="r2" href="notes.html#n2"><sup>[2]</sup></a>.</p>'),
+    ('notes.html', '<div id="n1"><p>First note.</p><p><a href="text.html#r1">Back</a></p></div>'
+                   '<div id="n2"><p>Second note.</p><p><a href="text.html#r2">Back</a></p></div>'),
+]
+
+
+class Footnotes(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def path(self, name):
+        return os.path.join(self.tmp.name, name)
+
+    def fix(self, docs, toc=None):
+        src, dst = self.path('in.epub'), self.path('out.epub')
+        make_epub(src, docs, toc)
+        pairs, notes = footnotes.fix_file(src, dst, log=lambda m: None)
+        if pairs:
+            self.check_invariants(docs, dst)
+        return pairs, notes, dst
+
+    def check_invariants(self, docs, dst):
+        """What must hold for every book the plugin writes: a second run changes nothing, no link inside a link,
+        no repeated id in a document, and no words lost except back-link labels and number headings."""
+        from lxml import etree
+        again = self.path('again-inv.epub')
+        self.assertEqual(footnotes.fix_file(dst, again, log=lambda m: None), (0, 0), 'a second run changed the book')
+        if os.path.exists(again):
+            os.remove(again)
+        out = read_docs(dst)[0]
+        words = lambda t: re.findall(r'\w+', t)
+        dropped = []
+        for name, body in docs:
+            root = etree.fromstring(('<body xmlns="http://www.w3.org/1999/xhtml">%s</body>' % body).encode('utf-8'),
+                                    etree.XMLParser(recover=True))
+            for el in root.iter():
+                if not isinstance(el.tag, str):
+                    continue
+                tag = el.tag.split('}')[-1]
+                if tag == 'a' and '#' in (el.get('href') or '') or tag in {'h1', 'h2', 'h3', 'h4', 'h5', 'h6'}:
+                    dropped += words(''.join(el.itertext()))
+        before = [w for name, body in docs for w in words(re.sub(r'<[^>]+>', ' ', body))]
+        after = [w for body in out.values() for w in words(re.sub(r'<[^>]+>', ' ', body.split('<body', 1)[-1]))]
+        lost = collections.Counter(before) - collections.Counter(after) - collections.Counter(dropped)
+        self.assertFalse(lost, 'words lost: %s' % dict(lost))
+        for name, body in out.items():
+            root = etree.fromstring(body.encode('utf-8'))
+            ids = [el.get('id') for el in root.iter() if isinstance(el.tag, str) and el.get('id')]
+            self.assertEqual(len(ids), len(set(ids)), 'repeated id in %s' % name)
+            for a in root.iter('{http://www.w3.org/1999/xhtml}a'):
+                self.assertFalse([x for x in a.iterancestors('{http://www.w3.org/1999/xhtml}a')], 'link inside a link in %s' % name)
+
+    def test_two_way_links_become_noteref_and_aside(self):
+        pairs, notes, dst = self.fix(TWO_WAY)
+        self.assertEqual((pairs, notes), (2, 2))
+        docs, opf = read_docs(dst)
+        self.assertEqual(count(NOTEREF, docs), 2)
+        self.assertEqual(count(FOOTNOTE, docs), 2)
+        self.assertRegex(opf, r'<package[^>]*version="3.0"')
+
+    def test_back_link_is_not_marked_as_a_reference(self):
+        # both sides have an id and a short marker, so each link qualifies as the other's reference;
+        # only the one read first is the reference
+        pairs, notes, dst = self.fix([
+            ('text.html', '<p>Body<a id="r1" href="notes.html#b1">[1]</a>.</p>'),
+            ('notes.html', '<p><a id="b1" href="text.html#r1">[1]</a> The note.</p>'),
+        ])
+        self.assertEqual((pairs, notes), (1, 1))
+        docs, _ = read_docs(dst)
+        self.assertIn('epub:type="noteref"', docs['text.html'])
+        self.assertNotIn('aside', docs['text.html'])
+        self.assertNotIn('noteref', docs['notes.html'])
+
+    def test_fixed_book_is_not_changed_again(self):
+        _, _, dst = self.fix(TWO_WAY)
+        again = self.path('again.epub')
+        self.assertEqual(footnotes.fix_file(dst, again, log=lambda m: None), (0, 0))
+        self.assertFalse(os.path.exists(again))
+
+    def test_book_without_notes_is_not_written(self):
+        pairs, notes, dst = self.fix([
+            ('text.html', '<p>See <a href="more.html#s2">section 2</a>.</p>'),
+            ('more.html', '<h2 id="s2">Section 2</h2><p>Text.</p>'),
+        ])
+        self.assertEqual((pairs, notes), (0, 0))
+        self.assertFalse(os.path.exists(dst))
+
+    def test_chapter_title_linking_to_contents_is_not_a_note(self):
+        # contents at the end of the book, linked both ways with the chapter heading
+        pairs, _, _ = self.fix([
+            ('ch1.html', '<h1><a id="t1" href="contents.html#c1">1</a></h1><p>Text.</p>'),
+            ('contents.html', '<p id="c1"><a href="ch1.html#t1">1</a></p>'),
+        ])
+        self.assertEqual(pairs, 0)
+
+    def test_superscript_reference_in_a_heading_is_a_note(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<h2>Title<sup><a id="r1" href="notes.html#n1">[1]</a></sup></h2><p>Text.</p>'),
+            ('notes.html', '<p id="n1">A note. <a href="text.html#r1">Back</a></p>'),
+        ])
+        self.assertEqual(pairs, 1)
+
+    def test_block_holding_several_notes_is_skipped(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>A<a id="r1" href="notes.html#n1">1</a> B<a id="r2" href="notes.html#n2">2</a></p>'),
+            ('notes.html', '<div><span id="n1">One. <a href="text.html#r1">^</a></span> '
+                           '<span id="n2">Two. <a href="text.html#r2">^</a></span></div>'),
+        ])
+        self.assertEqual(pairs, 0)
+
+    def test_definition_list_notes_become_one_aside_each(self):
+        pairs, notes, dst = self.fix([
+            ('text.html', '<p>A<sup><a id="p1" href="notes.html#f1">[1]</a></sup>'
+                          ' B<sup><a id="p2" href="notes.html#f2">[2]</a></sup></p>'),
+            ('notes.html', '<dl><dt><a id="f1" href="text.html#p1">[1]</a></dt><dd><p>One.</p></dd>'
+                           '<dt><a id="f2" href="text.html#p2">[2]</a></dt><dd><p>Two.</p></dd></dl>'),
+        ])
+        self.assertEqual((pairs, notes), (2, 2))
+        docs, _ = read_docs(dst)
+        self.assertNotIn('<dl', docs['notes.html'])
+        self.assertEqual(count(FOOTNOTE, docs), 2)
+        self.assertIn('One.', re.search(r'<aside.*?</aside>', docs['notes.html'], re.S).group(0))
+
+    def test_calibre_fb2_output_with_titled_one_way_links(self):
+        pairs, notes, dst = self.fix([
+            ('text.html', '<p>Word<a href="n1.html#n_1" title="The note text."><sup>[1]</sup></a>.</p>'),
+            ('n1.html', '<h1 id="n_1">1</h1><p>The note text.</p>'),
+        ])
+        self.assertEqual((pairs, notes), (1, 1))
+        docs, _ = read_docs(dst)
+        # the number heading is folded into the note as a link back, the shape a Kindle reads cleanly
+        self.assertRegex(docs['n1.html'], r'<aside id="n_1" epub:type="footnote"><p><a href="text.html#[^"]+">1</a>\. The note text\.</p>')
+        self.assertNotIn('<h1', docs['n1.html'])
+
+    def test_one_way_link_without_matching_title_is_ignored(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>Word<a href="n1.html#n_1" title="Something else">[1]</a>.</p>'),
+            ('n1.html', '<h1 id="n_1">1</h1><p>The note text.</p>'),
+        ])
+        self.assertEqual(pairs, 0)
+
+
+    def test_definition_list_note_with_id_on_the_description(self):
+        pairs, notes, dst = self.fix([
+            ('text.html', '<p>A<sup><a id="p1" href="notes.html#f1">[1]</a></sup></p>'),
+            ('notes.html', '<dl><dt>[1]</dt><dd id="f1"><p>One. <a href="text.html#p1">back</a></p></dd></dl>'),
+        ])
+        self.assertEqual((pairs, notes), (1, 1))
+        docs, _ = read_docs(dst)
+        self.assertNotIn('<dl', docs['notes.html'])
+        self.assertRegex(docs['notes.html'], r'(?s)<aside[^>]*footnote[^>]*>.*\[1\].*One\.')
+
+    def test_definition_list_keeps_its_own_id(self):
+        pairs, _, dst = self.fix([
+            ('text.html', '<p><a href="notes.html#notes">Notes</a>. A<sup><a id="p1" href="notes.html#f1">[1]</a></sup></p>'),
+            ('notes.html', '<dl id="notes"><dt><a id="f1" href="text.html#p1">[1]</a></dt><dd><p>One.</p></dd></dl>'),
+        ])
+        self.assertEqual(pairs, 1)
+        docs, _ = read_docs(dst)
+        self.assertRegex(docs['notes.html'], r'<aside[^>]*id="notes"')
+
+    def test_long_definition_list_note_is_skipped(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>A<sup><a id="p1" href="notes.html#f1">1</a></sup></p>'),
+            ('notes.html', '<dl><dt><a id="f1" href="text.html#p1">1</a></dt><dd><p>%s</p></dd></dl>' % ('word ' * 1300)),
+        ])
+        self.assertEqual(pairs, 0)
+
+    def test_word_link_with_a_matching_title_is_not_a_note(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>See <a href="#rust" title="Rust">Rust</a>.</p><h2 id="rust">Rust</h2><p>Rust is a language.</p>'),
+        ])
+        self.assertEqual(pairs, 0)
+
+    def test_contents_before_chapters_wrapped_in_divs_is_not_a_note(self):
+        pairs, _, _ = self.fix([
+            ('contents.html', '<p><a id="c1" href="ch1.html#t1">I</a></p>'),
+            ('ch1.html', '<div><h2 id="t1"><a href="contents.html#c1">I</a></h2><p>A short poem.</p></div>'),
+        ])
+        self.assertEqual(pairs, 0)
+
+    def test_back_link_of_an_existing_note_is_not_a_reference(self):
+        pairs, _, dst = self.fix([
+            ('text.html', '<aside id="n1" epub:type="footnote" xmlns:epub="http://www.idpf.org/2007/ops">'
+                          '<p><a id="b1" href="#r1">1</a> An old note.</p></aside>'
+                          '<p>Later text<a id="r1" href="#b1">1</a>.</p>'),
+        ])
+        docs, _ = read_docs(dst) if pairs else ({'text.html': ''}, '')
+        self.assertNotRegex(docs['text.html'], r'<a[^>]*id="b1"[^>]*noteref|<a[^>]*noteref[^>]*id="b1"')
+        self.assertNotRegex(docs['text.html'], r'<aside[^>]*>(?:(?!</aside>).)*Later text')
+
+
+    def test_contents_entry_with_a_back_link_in_the_chapter_is_not_a_note(self):
+        pairs, _, _ = self.fix([
+            ('contents.html', '<p><a id="c1" href="ch1.html#t1">1</a></p>'),
+            ('ch1.html', '<div><h2 id="t1">1</h2><p>A short poem.</p><p><a href="contents.html#c1">Contents</a></p></div>'),
+        ])
+        self.assertEqual(pairs, 0)
+
+    def test_figure_link_is_not_a_note(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>As <a id="r1" href="#fig1">Figure 1</a> shows.</p>'
+                          '<div id="fig1"><p>Caption.</p><p><a href="#r1">Back to text</a></p></div>'),
+        ])
+        self.assertEqual(pairs, 0)
+
+    def test_numbered_heading_inside_a_note_is_its_label(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>Body<sup><a id="r" href="notes.html#n">1</a></sup>.</p>'),
+            ('notes.html', '<section id="n"><h3><a href="text.html#r">1</a></h3><p>The note.</p></section>'),
+        ])
+        self.assertEqual(pairs, 1)
+
+    def test_note_id_inside_a_description_takes_the_whole_group(self):
+        pairs, _, dst = self.fix([
+            ('text.html', '<p>A<sup><a id="p1" href="notes.html#f1">[1]</a></sup></p>'),
+            ('notes.html', '<dl><dt>[1]</dt><dd><p id="f1">One. <a href="text.html#p1">back</a></p><p>Two.</p></dd></dl>'),
+        ])
+        self.assertEqual(pairs, 1)
+        docs, _ = read_docs(dst)
+        self.assertNotIn('<dl', docs['notes.html'])
+        self.assertRegex(docs['notes.html'], r'(?s)<aside[^>]*footnote[^>]*>.*\[1\].*One\..*Two\..*</aside>')
+
+    def test_grouped_definition_list_is_left_alone(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>A<sup><a id="p1" href="notes.html#f1">[1]</a></sup></p>'),
+            ('notes.html', '<dl><div><dt>[1]</dt><dd id="f1"><p>One. <a href="text.html#p1">back</a></p></dd></div></dl>'),
+        ])
+        self.assertEqual(pairs, 0)
+
+    def test_terms_sharing_a_description_are_left_alone(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>A<sup><a id="p1" href="notes.html#f1">1</a></sup> B<sup><a id="p2" href="notes.html#f2">2</a></sup></p>'),
+            ('notes.html', '<dl><dt><a id="f1" href="text.html#p1">1</a></dt><dt><a id="f2" href="text.html#p2">2</a></dt>'
+                           '<dd><p>Both.</p></dd></dl>'),
+        ])
+        self.assertEqual(pairs, 0)
+
+    def test_definition_list_language_and_direction_are_kept(self):
+        _, _, dst = self.fix([
+            ('text.html', '<p>A<sup><a id="p1" href="notes.html#f1">[1]</a></sup></p>'),
+            ('notes.html', '<dl lang="ar" dir="rtl"><dt><a id="f1" href="text.html#p1">[1]</a></dt><dd><p>One.</p></dd></dl>'),
+        ])
+        docs, _ = read_docs(dst)
+        self.assertRegex(docs['notes.html'], r'<aside[^>]*lang="ar"')
+        self.assertRegex(docs['notes.html'], r'<aside[^>]*dir="rtl"')
+
+    def test_rejected_reciprocal_link_does_not_fall_back_to_the_title(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>Read <a id="c" href="#ch" title="Introduction">1</a> first.</p>'
+                          '<section><h2 id="ch"><a href="#c">Introduction</a></h2><p>Introduction text.</p></section>'),
+        ])
+        self.assertEqual(pairs, 0)
+
+    def test_declared_note_of_any_tag_keeps_its_direction(self):
+        pairs, _, dst = self.fix([
+            ('text.html', '<div epub:type="footnote" xmlns:epub="http://www.idpf.org/2007/ops">'
+                          '<p><a id="b" href="#r">1</a> An old note.</p></div>'
+                          '<p>Later text<a id="r" href="#b">1</a>.</p>'),
+        ])
+        docs, _ = read_docs(dst) if pairs else ({'text.html': ''}, '')
+        self.assertNotRegex(docs['text.html'], r'<a[^>]*id="b"[^>]*noteref|<a[^>]*noteref[^>]*id="b"')
+        self.assertNotRegex(docs['text.html'], r'<aside[^>]*>(?:(?!</aside>).)*Later text')
+
+    def test_superscript_inside_a_word_is_not_a_marker(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>See <a href="#e" title="Energy">E=mc<sup>2</sup></a>.</p>'
+                          '<h2 id="e">Energy</h2><p>Energy can be measured in joules.</p>'),
+        ])
+        self.assertEqual(pairs, 0)
+
+    def test_table_cell_target_is_not_a_note(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>Value<a id="r" href="#n">1</a>.</p>'
+                          '<section><table><tr><td id="n">x <a href="#r">back</a></td></tr></table><p>Other text.</p></section>'),
+        ])
+        self.assertEqual(pairs, 0)
+
+
+    def chapters(self, contents):
+        docs = [('contents.html', contents)]
+        for i in (1, 2):
+            docs.append(('ch%d.html' % i, '<section><h2 id="t%d">%d</h2><p>A short poem.</p>'
+                                          '<p><a href="contents.html#c%d">Contents</a></p></section>' % (i, i, i)))
+        return docs
+
+    def test_row_of_chapter_numbers_is_not_a_note(self):
+        for a, b in (('1', '2'), ('a', 'b')):
+            pairs, _, _ = self.fix(self.chapters(
+                '<p><a id="c1" href="ch1.html#t1">%s</a> <a id="c2" href="ch2.html#t2">%s</a></p>' % (a, b)))
+            self.assertEqual(pairs, 0, (a, b))
+
+    def test_reference_in_a_table_cell_with_text_is_a_note(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<section><table><tr><td>Revenue<sup><a id="r1" href="notes.html#n1">1</a></sup></td>'
+                          '<td>12</td></tr></table></section>'),
+            ('notes.html', '<div id="n1"><p>Audited. <a href="text.html#r1">back</a></p></div>'),
+        ])
+        self.assertEqual(pairs, 1)
+
+    def test_contents_table_is_not_a_note(self):
+        pairs, _, _ = self.fix(self.chapters(
+            '<table><tr><td><a id="c1" href="ch1.html#t1">1</a></td><td>A poem</td></tr>'
+            '<tr><td><a id="c2" href="ch2.html#t2">2</a></td><td>Another</td></tr></table>'))
+        self.assertEqual(pairs, 0)
+
+    def test_nested_contents_entry_is_not_a_note(self):
+        pairs, _, _ = self.fix(self.chapters(
+            '<ul><li><a id="c1" href="ch1.html#t1">1</a><ul><li>Part A</li></ul></li>'
+            '<li><a id="c2" href="ch2.html#t2">2</a></li></ul>'))
+        self.assertEqual(pairs, 0)
+
+    def test_lowercase_word_link_is_not_a_note(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>The map is <a id="r1" href="maps.html#m1">here</a> for reference.</p>'),
+            ('maps.html', '<div id="m1"><p>Map of the region.</p><p><a href="text.html#r1">Return</a></p></div>'),
+        ])
+        self.assertEqual(pairs, 0)
+
+    def test_other_marker_shapes_are_notes(self):
+        for marker in ('(1)', '¹', 'iv', 'a'):
+            pairs, _, _ = self.fix([
+                ('text.html', '<p>Body<a id="r1" href="notes.html#n1">%s</a> more.</p>' % marker),
+                ('notes.html', '<div id="n1"><p>First note. <a href="text.html#r1">back</a></p></div>'),
+            ])
+            self.assertEqual(pairs, 1, marker)
+
+    def test_declared_noteref_is_a_note(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>Body<a id="r1" epub:type="noteref" xmlns:epub="http://www.idpf.org/2007/ops" '
+                          'href="notes.html#n1">Note 1</a> more.</p>'),
+            ('notes.html', '<div id="n1"><p>First note. <a href="text.html#r1">back</a></p></div>'),
+        ])
+        self.assertEqual(pairs, 1)
+
+    def test_heading_under_body_with_a_back_link_is_not_a_titled_note(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>Read <a id="r" href="#ch" title="Introduction">1</a> first.</p>'
+                          '<h2 id="ch"><a href="#r">Introduction</a></h2><p>Introduction text.</p>'),
+        ])
+        self.assertEqual(pairs, 0)
+
+    def test_fragment_inside_a_declared_endnote_takes_the_whole_note(self):
+        pairs, _, dst = self.fix([
+            ('text.html', '<p>Body<sup><a id="r" href="notes.html#start">1</a></sup>.</p>'),
+            ('notes.html', '<section epub:type="endnote" xmlns:epub="http://www.idpf.org/2007/ops">'
+                           '<p id="start">First. <a href="text.html#r">back</a></p><p>Second.</p></section>'),
+        ])
+        self.assertEqual(pairs, 1)
+        docs, _ = read_docs(dst)
+        self.assertRegex(docs['notes.html'], r'(?s)<aside[^>]*footnote[^>]*>.*First\..*Second\..*</aside>')
+
+    def test_paragraph_in_a_table_cell_is_not_a_note(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>Revenue<a id="r" href="#v">1</a> grew.</p>'
+                          '<table><tr><td><p id="v">Revenue <a href="#r">back</a></p></td></tr></table>'),
+        ])
+        self.assertEqual(pairs, 0)
+
+
+    def test_contents_block_with_a_heading_is_not_a_note(self):
+        pairs, _, _ = self.fix(self.chapters(
+            '<div><h2>Contents</h2><a id="c1" href="ch1.html#t1">1</a><br/><a id="c2" href="ch2.html#t2">2</a></div>'))
+        self.assertEqual(pairs, 0)
+
+    def test_contents_entry_with_a_paragraph_inside_is_not_a_note(self):
+        pairs, _, _ = self.fix(self.chapters(
+            '<ul><li><a id="c1" href="ch1.html#t1">1</a><p>Part A</p></li>'
+            '<li><a id="c2" href="ch2.html#t2">2</a></li></ul>'))
+        self.assertEqual(pairs, 0)
+
+    def test_contents_line_with_a_plain_title_is_not_a_note(self):
+        docs = self.chapters('<p><a id="c1" href="ch1.html#t1">1.</a> The Arrival</p>'
+                             '<p><a id="c2" href="ch2.html#t2">2.</a> The Departure</p>')
+        toc = [('Contents', 'contents.html'), ('The Arrival', 'ch1.html#t1'), ('The Departure', 'ch2.html')]
+        pairs, _, _ = self.fix(docs, toc)
+        self.assertEqual(pairs, 0)
+
+    def test_inline_element_typed_as_a_note_keeps_its_paragraph(self):
+        pairs, _, dst = self.fix([
+            ('text.html', '<p>Body<a id="r1" href="notes.html#n1">1</a> more.</p>'),
+            ('notes.html', '<p><a id="n1" href="text.html#r1" epub:type="footnote" '
+                           'xmlns:epub="http://www.idpf.org/2007/ops">1</a> The note text.</p>'),
+        ])
+        self.assertEqual(pairs, 1)
+        docs, _ = read_docs(dst)
+        self.assertRegex(docs['notes.html'], r'(?s)<aside[^>]*footnote[^>]*>.*The note text\..*</aside>')
+        self.assertNotRegex(docs['notes.html'], r'<p[^>]*>\s*<aside')
+
+    def test_description_typed_as_a_note_is_mapped_to_its_term(self):
+        pairs, _, dst = self.fix([
+            ('text.html', '<p>A<sup><a id="p1" href="notes.html#f1">[1]</a></sup></p>'),
+            ('notes.html', '<dl><dt>[1]</dt><dd id="f1" epub:type="endnote" xmlns:epub="http://www.idpf.org/2007/ops">'
+                           '<p>One. <a href="text.html#p1">back</a></p></dd></dl>'),
+        ])
+        self.assertEqual(pairs, 1)
+        docs, _ = read_docs(dst)
+        self.assertNotIn('<dl', docs['notes.html'])
+
+    def test_footnote_on_a_number_in_a_table_cell_is_a_note(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<section><p>Results.</p><table><tr><th>Revenue</th>'
+                          '<td>1,234<sup><a id="r1" href="notes.html#n1">1</a></sup></td></tr></table></section>'),
+            ('notes.html', '<div id="n1"><p>Audited figure. <a href="text.html#r1">back</a></p></div>'),
+        ])
+        self.assertEqual(pairs, 1)
+
+    def test_long_declared_noteref_is_a_note(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>Body<a id="r1" epub:type="noteref" xmlns:epub="http://www.idpf.org/2007/ops" '
+                          'href="notes.html#n1">Footnote 1</a> more.</p>'),
+            ('notes.html', '<div id="n1"><p>First note. <a href="text.html#r1">back</a></p></div>'),
+        ])
+        self.assertEqual(pairs, 1)
+
+
+    def test_reference_in_an_epigraph_is_a_note(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<div><p>Epigraph text.</p><blockquote><i>Author<a href="n1.html#n_1" title="Source.">'
+                          '<sup>[1]</sup></a></i></blockquote></div>'),
+            ('n1.html', '<h1 id="n_1">1</h1><p>Source.</p>'),
+        ])
+        self.assertEqual(pairs, 1)
+
+
+    def test_contents_entry_for_the_enclosing_section_is_not_a_note(self):
+        docs = [('contents.html', '<p><a id="c1" href="ch.html#h">1.</a> The Arrival</p>'),
+                ('ch.html', '<section id="chapter"><h2 id="h">The Arrival</h2><p>A short poem.</p>'
+                            '<p><a href="contents.html#c1">Contents</a></p></section>')]
+        pairs, _, _ = self.fix(docs, [('Contents', 'contents.html'), ('The Arrival', 'ch.html#chapter')])
+        self.assertEqual(pairs, 0)
+
+    def test_text_after_a_chapter_does_not_hide_its_start(self):
+        docs = [('contents.html', '<p><a id="c1" href="ch1.html#t1">1.</a> The Arrival</p>'),
+                ('ch1.html', '<section><h2><span><a id="t1">1</a></span> The Arrival</h2><p>A short poem.</p>'
+                             '<p><a href="contents.html#c1">Contents</a></p></section>')]
+        pairs, _, _ = self.fix(docs, [('Contents', 'contents.html'), ('The Arrival', 'ch1.html')])
+        self.assertEqual(pairs, 0)
+
+    def test_percent_encoded_contents_fragment_matches(self):
+        docs = [('contents.html', '<p><a id="c1" href="ch1.html#гл1">1.</a> The Arrival</p>'),
+                ('ch1.html', '<p>Intro.</p><section><h2 id="гл1">1</h2><p>A short poem.</p>'
+                             '<p><a href="contents.html#c1">Contents</a></p></section>')]
+        pairs, _, _ = self.fix(docs, [('Contents', 'contents.html'), ('The Arrival', 'ch1.html#%D0%B3%D0%BB1')])
+        self.assertEqual(pairs, 0)
+
+    def test_notes_file_listed_in_the_contents_keeps_its_first_note(self):
+        docs = [('text.html', '<p>A<a id="r1" href="notes.html#n1">1</a> and B<a id="r2" href="notes.html#n2">2</a>.</p>'),
+                ('notes.html', '<p id="n1"><a href="text.html#r1">1</a> First note.</p>'
+                               '<p id="n2"><a href="text.html#r2">2</a> Second note.</p>')]
+        pairs, _, _ = self.fix(docs, [('Text', 'text.html'), ('Notes', 'notes.html')])
+        self.assertEqual(pairs, 2)
+
+    def test_footnote_on_a_number_in_a_wrapped_cell_or_caption_is_a_note(self):
+        for cell in ('<td><p>1,234<sup><a id="r1" href="notes.html#n1">1</a></sup></p></td>',
+                     '<td><div>25<sup><a id="r1" href="notes.html#n1">1</a></sup></div></td>'):
+            pairs, _, _ = self.fix([
+                ('text.html', '<section><p>Results.</p><table><tr><th>Revenue</th>%s</tr></table></section>' % cell),
+                ('notes.html', '<div id="n1"><p>Audited figure. <a href="text.html#r1">back</a></p></div>'),
+            ])
+            self.assertEqual(pairs, 1, cell)
+        pairs, _, _ = self.fix([
+            ('text.html', '<section><p>Results.</p><table><caption>Population<sup><a id="r1" href="notes.html#n1">1</a>'
+                          '</sup></caption><tr><td>25</td></tr></table></section>'),
+            ('notes.html', '<div id="n1"><p>Census. <a href="text.html#r1">back</a></p></div>'),
+        ])
+        self.assertEqual(pairs, 1)
+
+    def test_typed_paragraph_in_a_table_or_list_follows_the_untyped_rules(self):
+        ep = 'xmlns:epub="http://www.idpf.org/2007/ops"'
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>Revenue<a id="r" href="#n">1</a> grew.</p>'
+                          '<table><tr><td><p id="n" epub:type="endnote" %s>Revenue <a href="#r">back</a></p></td></tr></table>' % ep),
+        ])
+        self.assertEqual(pairs, 0)
+        pairs, _, dst = self.fix([
+            ('text.html', '<p>A<sup><a id="p1" href="notes.html#n">[1]</a></sup></p>'),
+            ('notes.html', '<dl><dt>[1]</dt><dd><p id="n" epub:type="endnote" %s>One. <a href="text.html#p1">back</a></p>'
+                           '<p>Second para.</p></dd></dl>' % ep),
+        ])
+        self.assertEqual(pairs, 1)
+        docs, _ = read_docs(dst)
+        self.assertNotIn('<dl', docs['notes.html'])
+        self.assertRegex(docs['notes.html'], r'(?s)<aside[^>]*footnote[^>]*>.*\[1\].*Second para\..*</aside>')
+
+
+    def test_chapter_with_text_after_it_listed_whole_is_not_a_note(self):
+        docs = [('contents.html', '<p><a id="c1" href="ch1.html#t1">1.</a> The Arrival</p>'),
+                ('ch1.html', '<div><section><h2 id="t1">1</h2><p>A short poem about the arrival of spring.</p>'
+                             '<p><a href="contents.html#c1">Contents</a></p></section></div>The end.')]
+        pairs, _, _ = self.fix(docs, [('Contents', 'contents.html'), ('The Arrival', 'ch1.html')])
+        self.assertEqual(pairs, 0)
+
+    def test_converted_definition_list_with_typed_parts_is_stable(self):
+        ep = 'xmlns:epub="http://www.idpf.org/2007/ops"'
+        _, _, dst = self.fix([
+            ('text.html', '<p>A<sup><a id="p1" href="notes.html#f1">[1]</a></sup></p>'),
+            ('notes.html', '<dl><dt>[1]</dt><dd id="f1" epub:type="endnote" %s>'
+                           '<p epub:type="endnote">One. <a href="text.html#p1">back</a></p></dd></dl>' % ep),
+        ])
+        again = self.path('again.epub')
+        self.assertEqual(footnotes.fix_file(dst, again, log=lambda m: None), (0, 0))
+        docs, _ = read_docs(dst)
+        self.assertEqual(count(r'<aside', docs), 1)
+
+    def test_titled_link_to_a_contents_section_is_not_a_note(self):
+        docs = [('contents.html', '<p><a id="c1" href="ch.html#h" title="The Arrival">1.</a> The Arrival</p>'),
+                ('ch.html', '<section id="chapter"><h2 id="h">The Arrival</h2><p>The Arrival was late.</p></section>')]
+        pairs, _, _ = self.fix(docs, [('Contents', 'contents.html'), ('The Arrival', 'ch.html#chapter')])
+        self.assertEqual(pairs, 0)
+
+    def test_declared_footnote_in_a_listed_file_is_a_note(self):
+        ep = 'xmlns:epub="http://www.idpf.org/2007/ops"'
+        docs = [('text.html', '<p>Body<a id="r" href="notes.html#n">1</a> more.</p>'),
+                ('notes.html', '<aside id="n" epub:type="footnote" %s><p><a href="text.html#r">1</a> The note.</p></aside>' % ep)]
+        pairs, _, _ = self.fix(docs, [('Text', 'text.html'), ('Notes', 'notes.html')])
+        self.assertEqual(pairs, 1)
+
+    def test_typed_aside_inside_a_glossary_definition_is_a_note(self):
+        ep = 'xmlns:epub="http://www.idpf.org/2007/ops"'
+        pairs, _, _ = self.fix([
+            ('text.html', '<h1>Glossary</h1><dl><dt>Term1</dt><dd><p>Definition1<sup><a id="r1" href="#n1">1</a></sup>.</p>'
+                          '<aside id="n1" epub:type="footnote" %s><p><a href="#r1">1</a> Note 1.</p></aside></dd>'
+                          '<dt>Term2</dt><dd><p>Definition2.</p></dd></dl>' % ep),
+        ])
+        self.assertEqual(pairs, 1)
+
+    def test_contents_entry_for_a_wrapper_around_the_chapter_is_not_a_note(self):
+        docs = [('contents.html', '<p><a id="c1" href="ch.html#h">1.</a> The Arrival</p>'),
+                ('ch.html', '<div id="chapter"><section><h2 id="h">The Arrival</h2><p>A short poem.</p>'
+                            '<p><a href="contents.html#c1">Contents</a></p></section></div>')]
+        pairs, _, _ = self.fix(docs, [('Contents', 'contents.html'), ('The Arrival', 'ch.html#chapter')])
+        self.assertEqual(pairs, 0)
+
+    def test_contents_table_with_punctuated_numbers_is_not_a_note(self):
+        pairs, _, _ = self.fix(self.chapters(
+            '<table><tr><td><p><a id="c1" href="ch1.html#t1">1</a>.</p></td><td><p>A poem</p></td></tr>'
+            '<tr><td><a id="c2" href="ch2.html#t2">2</a>.</td><td>Another</td></tr></table>'))
+        self.assertEqual(pairs, 0)
+
+
+    def test_heading_note_stops_at_a_following_section(self):
+        pairs, _, dst = self.fix([
+            ('text.html', '<p>Word<a href="n.html#n" title="Note text."><sup>[1]</sup></a>.</p>'),
+            ('n.html', '<h1 id="n">1</h1><p>Note text.</p><section id="next"><h1>Appendix</h1><p>Appendix text.</p></section>'),
+        ])
+        self.assertEqual(pairs, 1)
+        docs, _ = read_docs(dst)
+        self.assertNotRegex(docs['n.html'], r'(?s)<aside.*Appendix.*</aside>')
+
+    def test_plain_type_attributes_in_an_epub_are_not_markup(self):
+        # what converting an AZW3 the plugin fixed back to EPUB leaves behind
+        pairs, _, dst = self.fix([
+            ('text.html', '<p>Body<a id="r1" type="noteref" href="notes.html#n1"><sup>[1]</sup></a> more.</p>'),
+            ('notes.html', '<aside id="n1" type="footnote"><p>A note. <a href="text.html#r1">back</a></p></aside>'),
+        ])
+        self.assertEqual(pairs, 1)
+        docs, opf = read_docs(dst)
+        self.assertEqual(count(NOTEREF, docs), 1)
+        self.assertRegex(opf, r'<package[^>]*version="3.0"')
+
+    def test_plain_note_type_inside_a_converted_list_is_removed(self):
+        _, _, dst = self.fix([
+            ('text.html', '<p>A<sup><a id="p1" href="notes.html#f1">[1]</a></sup></p>'),
+            ('notes.html', '<dl><dt>[1]</dt><dd id="f1" type="endnote"><p>One. <a href="text.html#p1">back</a></p></dd></dl>'),
+        ])
+        docs, _ = read_docs(dst)
+        self.assertNotIn('type="endnote"', docs['notes.html'])
+
+    def test_short_chapter_with_text_after_it_listed_whole_is_not_a_note(self):
+        docs = [('contents.html', '<p><a id="c1" href="ch1.html#t1">1.</a> The Arrival</p>'
+                                  '<p><a id="c2" href="ch2.html#t2">2.</a> The Departure</p>')]
+        for i in (1, 2):
+            docs.append(('ch%d.html' % i, '<div><section><h2 id="t%d">%d</h2><p>A short poem.</p>'
+                                          '<p><a href="contents.html#c%d">Contents</a></p></section></div>The end.' % (i, i, i)))
+        pairs, _, _ = self.fix(docs, [('Contents', 'contents.html'), ('One', 'ch1.html'), ('Two', 'ch2.html')])
+        self.assertEqual(pairs, 0)
+
+    def test_long_first_note_in_a_listed_notes_file_is_a_note(self):
+        docs = [('text.html', '<p>A<a id="r1" href="notes.html#n1">1</a> and B<a id="r2" href="notes.html#n2">2</a>.</p>'),
+                ('notes.html', '<p id="n1"><a href="text.html#r1">1</a> %s</p>'
+                               '<p id="n2"><a href="text.html#r2">2</a> Short.</p>' % ('A long note. ' * 40))]
+        pairs, _, _ = self.fix(docs, [('Text', 'text.html'), ('Notes', 'notes.html')])
+        self.assertEqual(pairs, 2)
+
+    def test_contents_entry_for_the_body_id_is_not_a_note(self):
+        docs = [('contents.html', '<p><a id="c1" href="ch.html#h">1.</a> The Arrival</p>'),
+                ('ch.html', '<section><h2 id="h">The Arrival</h2><p>A short poem.</p>'
+                            '<p><a href="contents.html#c1">Contents</a></p></section>')]
+        src, dst = self.path('in.epub'), self.path('out.epub')
+        make_epub(src, docs, [('Contents', 'contents.html'), ('The Arrival', 'ch.html#chapter')])
+        with zipfile.ZipFile(src) as z:
+            files = {n: z.read(n) for n in z.namelist()}
+        files['ch.html'] = files['ch.html'].replace(b'<body>', b'<body id="chapter">')
+        with zipfile.ZipFile(src, 'w') as z:
+            for n, data in files.items():
+                z.writestr(n, data, compress_type=zipfile.ZIP_STORED if n == 'mimetype' else zipfile.ZIP_DEFLATED)
+        self.assertEqual(footnotes.fix_file(src, dst, log=lambda m: None), (0, 0))
+
+
+    def test_chapter_with_its_own_footnote_listed_whole_stays_a_chapter(self):
+        docs = [('contents.html', '<p><a id="c1" href="ch1.html#t1">1.</a> The Arrival</p>'
+                                  '<p><a id="c2" href="ch2.html#t2">2.</a> The Departure</p>'),
+                ('ch1.html', '<section><h2 id="t1">1</h2><p>%s<a id="r1" href="#n1"><sup>1</sup></a>.</p>'
+                             '<p><a href="contents.html#c1">Contents</a></p></section>'
+                             '<p id="n1"><a href="#r1">1</a> A note.</p>' % ('Prose. ' * 50)),
+                ('ch2.html', '<section><h2 id="t2">2</h2><p>Prose.</p><p><a href="contents.html#c2">Contents</a></p></section>')]
+        pairs, _, dst = self.fix(docs, [('Contents', 'contents.html'), ('One', 'ch1.html'), ('Two', 'ch2.html')])
+        self.assertEqual(pairs, 1)
+        docs, _ = read_docs(dst)
+        self.assertNotIn('noteref', docs['contents.html'])
+        self.assertIn('noteref', docs['ch1.html'])
+
+    def test_heading_note_keeps_a_titled_poem(self):
+        pairs, _, dst = self.fix([
+            ('text.html', '<p>Word<a href="n.html#n_1" title="The translation of the verse follows."><sup>[1]</sup></a>.</p>'),
+            ('n.html', '<h2 id="n_1">1</h2><p>The translation of the verse follows.</p>'
+                       '<blockquote><div><h3>Autumn</h3><p>Leaves fall.</p></div></blockquote><p>Translated by the author.</p>'),
+        ])
+        self.assertEqual(pairs, 1)
+        docs, _ = read_docs(dst)
+        self.assertRegex(docs['n.html'], r'(?s)<aside[^>]*>.*Autumn.*Translated by the author\..*</aside>')
+
+    def test_plain_types_in_an_epub_still_shape_the_note(self):
+        # an AZW3 the plugin fixed, converted back to EPUB: the aside and the long reference keep plain types
+        pairs, _, dst = self.fix([
+            ('text.html', '<p>A<a id="r1" type="noteref" href="notes.html#n1">Footnote 1</a> more.</p>'),
+            ('notes.html', '<aside type="footnote"><div id="n1"><a href="text.html#r1">[1]</a></div>'
+                           '<div><p>One.</p></div></aside>'),
+        ])
+        self.assertEqual(pairs, 1)
+        docs, _ = read_docs(dst)
+        self.assertEqual(count(r'<aside', docs), 1)
+        self.assertEqual(count(FOOTNOTE, docs), 1)
+        self.assertEqual(count(NOTEREF, docs), 1)
+
+    def test_body_contents_target_ignores_whitespace(self):
+        docs = [('text.html', '<p>Read <a href="ch.html#h" title="Arrival at dawn.">1</a> first.</p>'),
+                ('ch.html', '<h1 id="h">1</h1><p>Arrival at dawn.</p>')]
+        src, dst = self.path('in.epub'), self.path('out.epub')
+        make_epub(src, docs, [('Text', 'text.html'), ('Arrival', 'ch.html#chapter')])
+        with zipfile.ZipFile(src) as z:
+            files = {n: z.read(n) for n in z.namelist()}
+        files['ch.html'] = files['ch.html'].replace(b'<body>', b'<body id="chapter">')
+        with zipfile.ZipFile(src, 'w') as z:
+            for n, data in files.items():
+                z.writestr(n, data, compress_type=zipfile.ZIP_STORED if n == 'mimetype' else zipfile.ZIP_DEFLATED)
+        self.assertEqual(footnotes.fix_file(src, dst, log=lambda m: None), (0, 0))
+
+
+    def test_large_notes_file_is_fast(self):
+        import time
+        n = 3000
+        refs = ''.join('<p>Text %d<a id="r%d" href="notes.html#n%d">%d</a>.</p>' % (i, i, i, i) for i in range(n))
+        notes = '<section>' + ''.join('<p id="n%d"><a href="text.html#r%d">%d</a> %s</p>' % (i, i, i, 'x' * 85)
+                                      for i in range(n)) + '</section>'
+        start = time.time()
+        pairs, _, _ = self.fix([('text.html', refs), ('notes.html', notes)])
+        self.assertEqual(pairs, n)
+        self.assertLess(time.time() - start, 10)
+
+    def test_anchor_after_text_in_a_chapter_heading(self):
+        docs = [('contents.html', '<p><a id="c1" href="ch1.html#h1">1.</a> The Arrival</p>'
+                                  '<p><a id="c2" href="ch2.html#h2">2.</a> The Departure</p>')]
+        for i in (1, 2):
+            docs.append(('ch%d.html' % i, '<section><h1>Chapter <span id="h%d">%d</span></h1><p>A short poem.</p>'
+                                          '<p><a href="contents.html#c%d">Contents</a></p></section>' % (i, i, i)))
+        pairs, _, _ = self.fix(docs, [('Contents', 'contents.html'), ('One', 'ch1.html'), ('Two', 'ch2.html')])
+        self.assertEqual(pairs, 0)
+
+    def test_heading_note_keeps_a_subtitle(self):
+        pairs, _, dst = self.fix([
+            ('text.html', '<p>Word<a href="n.html#n_1" title="The first part of the note."><sup>[1]</sup></a>.</p>'),
+            ('n.html', '<h1 id="n_1">1</h1><p>The first part of the note.</p><h5 class="subtitle">Second letter</h5>'
+                       '<p>Text after the subtitle.</p>'),
+        ])
+        self.assertEqual(pairs, 1)
+        docs, _ = read_docs(dst)
+        self.assertRegex(docs['n.html'], r'(?s)<aside[^>]*>.*Second letter.*Text after the subtitle\..*</aside>')
+
+    def test_heading_note_stops_at_a_following_titled_block(self):
+        pairs, _, dst = self.fix([
+            ('text.html', '<p>Word<a href="n.html#n" title="Note text."><sup>[1]</sup></a>.</p>'),
+            ('n.html', '<h2 id="n">1</h2><p>Note text.</p><div id="appendix"><h1>Appendix</h1><p>Reference table.</p></div>'),
+        ])
+        self.assertEqual(pairs, 1)
+        docs, _ = read_docs(dst)
+        self.assertNotRegex(docs['n.html'], r'(?s)<aside.*Appendix.*</aside>')
+
+    def test_footnote_in_a_navigation_document_with_a_chapter(self):
+        src, dst = self.path('in.epub'), self.path('out.epub')
+        make_epub(src, [('book.html', '<nav epub:type="toc" xmlns:epub="http://www.idpf.org/2007/ops"><ol><li>'
+                                      '<a href="book.html#ch">Chapter</a></li></ol></nav>'
+                                      '<h1 id="ch">Chapter</h1><p>Body<a id="r1" href="#n1"><sup>1</sup></a> more.</p>'
+                                      '<p id="n1"><a href="#r1">1</a> The note.</p>')], nav='book.html')
+        self.assertEqual(footnotes.fix_file(src, dst, log=lambda m: None)[0], 1)
+
+
+    def test_heading_note_stops_at_the_next_fb2_body(self):
+        pairs, _, dst = self.fix([
+            ('text.html', '<p>Word<a href="n.html#n_1" title="The first note text."><sup>[1]</sup></a>.</p>'),
+            ('n.html', '<h1 id="n_1">1</h1><p>The first note text.</p><hr/><h4>comments</h4><p>About the comments.</p>'),
+        ])
+        self.assertEqual(pairs, 1)
+        docs, _ = read_docs(dst)
+        self.assertNotRegex(docs['n.html'], r'(?s)<aside.*comments.*</aside>')
+
+    def test_calibre_docx_footnotes_are_notes(self):
+        notes = ''.join('<dl id="note_%d" class="footnote"><dt>[<a href="text.html#back_note_%d">\u2190%d</a>]</dt>'
+                        '<dd><p>Footnote %d text.</p></dd></dl>' % (i, i, i, i) for i in (1, 2))
+        pairs, notes_n, dst = self.fix([
+            ('text.html', '<p>One<sup><a id="back_note_1" href="notes.html#note_1" class="noteref">1</a></sup> and '
+                          'two<sup><a id="back_note_2" href="notes.html#note_2" class="noteref">2</a></sup>.</p>'),
+            ('notes.html', notes),
+        ])
+        self.assertEqual((pairs, notes_n), (2, 2))
+        docs, _ = read_docs(dst)
+        self.assertNotIn('<dl', docs['notes.html'])
+        self.assertRegex(docs['notes.html'], r'<aside[^>]*id="note_1"')
+
+    def test_link_in_a_chapter_navigation_block_is_not_a_note(self):
+        pairs, _, _ = self.fix([
+            ('first.html', '<p>Text.</p><nav><ol><li>Next section <a id="r" href="second.html#scene">2</a></li></ol></nav>'),
+            ('second.html', '<p>Intro.</p><div id="scene"><p>The scene. <a href="first.html#r">Back</a></p></div>'),
+        ])
+        self.assertEqual(pairs, 0)
+
+    def test_large_notes_list_is_fast(self):
+        import time
+        n = 3000
+        refs = ''.join('<p>Text %d<sup><a id="r%d" href="notes.html#n%d">%d</a></sup>.</p>' % (i, i, i, i) for i in range(n))
+        notes = '<dl>' + ''.join('<dt><a id="n%d" href="text.html#r%d">%d</a></dt><dd><p>%s</p></dd>' % (i, i, i, 'x' * 85)
+                                 for i in range(n)) + '</dl>'
+        start = time.time()
+        pairs, _, _ = self.fix([('text.html', refs), ('notes.html', notes)])
+        self.assertEqual(pairs, n)
+        self.assertLess(time.time() - start, 10)
+
+
+    def test_titled_note_whose_heading_is_in_the_contents_is_a_note(self):
+        # calibre's AZW3 output lists every FB2 note heading in the contents by its id
+        docs = [('text.html', '<p>Word<a href="n.html#n_1" title="The note text."><sup>[1]</sup></a>.</p>'),
+                ('n.html', '<h1 id="n_1">1</h1><p>The note text.</p>')]
+        pairs, _, _ = self.fix(docs, [('Text', 'text.html'), ('1', 'n.html#n_1')])
+        self.assertEqual(pairs, 1)
+
+    def test_heading_note_stops_at_an_untitled_note(self):
+        pairs, _, dst = self.fix([
+            ('text.html', '<p>One<a href="n.html#n_1" title="First note."><sup>[1]</sup></a> and '
+                          'two<a href="n.html#n_2" title="Second note."><sup>[2]</sup></a>.</p>'),
+            ('n.html', '<h1 id="n_1">1</h1><p>First note.</p><div><a id="n_2"></a></div><p>Second note.</p>'),
+        ])
+        docs, _ = read_docs(dst)
+        self.assertNotRegex(docs['n.html'], r'(?s)<aside[^>]*n_1[^>]*>(?:(?!</aside>).)*Second note')
+
+    def test_definition_list_visibility_attributes_are_kept(self):
+        _, _, dst = self.fix([
+            ('text.html', '<p>A<sup><a id="p1" href="notes.html#n">[1]</a></sup></p>'),
+            ('notes.html', '<dl id="n" hidden="hidden" style="color: navy"><dt><a href="text.html#p1">[1]</a></dt>'
+                           '<dd><p>One.</p></dd></dl>'),
+        ])
+        docs, _ = read_docs(dst)
+        self.assertRegex(docs['notes.html'], r'<aside[^>]*hidden="hidden"')
+        self.assertRegex(docs['notes.html'], r'<aside[^>]*style="color: navy"')
+
+
+    def test_titled_cross_reference_to_a_listed_chapter_is_not_a_note(self):
+        # calibre's FB2 conversion titles every link, cross-references included
+        for chapter in ('<section id="chapter"><h2 id="h">The Arrival</h2><p>The Arrival was late.</p></section>',
+                        '<h2 id="h">The Arrival</h2><p>The Arrival was late.</p>'):
+            docs = [('text.html', '<p>See chapter <a href="ch.html#h" title="The Arrival">2</a> for more.</p>'),
+                    ('ch.html', chapter)]
+            pairs, _, _ = self.fix(docs, [('Text', 'text.html'), ('The Arrival', 'ch.html#h')])
+            self.assertEqual(pairs, 0, chapter)
+
+    def test_empty_hidden_attribute_is_kept(self):
+        _, _, dst = self.fix([
+            ('text.html', '<p>A<sup><a id="p1" href="notes.html#n">[1]</a></sup></p>'),
+            ('notes.html', '<dl id="n" hidden=""><dt><a href="text.html#p1">[1]</a></dt><dd><p>One.</p></dd></dl>'),
+        ])
+        docs, _ = read_docs(dst)
+        self.assertRegex(docs['notes.html'], r'<aside[^>]*hidden=""')
+
+    def test_heading_note_keeps_a_titled_subsection_listed_in_the_inline_contents(self):
+        pairs, _, dst = self.fix([
+            ('text.html', '<p><a href="n.html#TOC_2">Letter</a></p>'
+                          '<p>Word<a href="n.html#n_1" title="The first note."><sup>[1]</sup></a>.</p>'),
+            ('n.html', '<h2 id="n_1">1</h2><p>The first note.</p><h3><a id="TOC_2"></a>Letter</h3><p>Text of the letter.</p>'),
+        ])
+        self.assertEqual(pairs, 1)
+        docs, _ = read_docs(dst)
+        self.assertRegex(docs['n.html'], r'(?s)<aside[^>]*>.*Text of the letter\..*</aside>')
+
+    def test_page_list_link_does_not_cut_a_note(self):
+        pairs, _, dst = self.fix([
+            ('text.html', '<nav epub:type="page-list" xmlns:epub="http://www.idpf.org/2007/ops"><ol><li>'
+                          '<a href="n.html#pg12">12</a></li></ol></nav>'
+                          '<p>Word<a href="n.html#n_1" title="First para."><sup>[1]</sup></a>.</p>'),
+            ('n.html', '<h1 id="n_1">1</h1><p>First para.</p><p>Second <span id="pg12"></span>para.</p><p>Third para.</p>'),
+        ])
+        self.assertEqual(pairs, 1)
+        docs, _ = read_docs(dst)
+        self.assertRegex(docs['n.html'], r'(?s)<aside[^>]*>.*Third para\..*</aside>')
+
+
+    def test_titled_cross_reference_to_a_chapter_listed_whole_is_not_a_note(self):
+        for chapter in ('<h2 id="ch2">2</h2><p>The train arrived.</p><p>Everyone left.</p>',
+                        '<section id="ch2"><h2>2</h2><p>The train arrived.</p></section>',
+                        '<p id="ch2">The train arrived.</p><p>Everyone left.</p>'):
+            docs = [('text.html', '<p>See chapter <a href="ch.html#ch2" title="The train arrived.">2</a> for more.</p>'),
+                    ('ch.html', chapter)]
+            pairs, _, _ = self.fix(docs, [('Text', 'text.html'), ('Chapter 2', 'ch.html')])
+            self.assertEqual(pairs, 0, chapter)
+
+    def test_marker_titled_inline_contents_entry_does_not_cut_a_note(self):
+        pairs, _, dst = self.fix([
+            ('text.html', '<ul><li><a href="n.html#TOC_2">1</a></li></ul>'
+                          '<p>Word<a href="n.html#n_1" title="The first note."><sup>[1]</sup></a>.</p>'),
+            ('n.html', '<h2 id="n_1">1</h2><p>The first note.</p><h3><a id="TOC_2"></a>1</h3><p>Text of the second part.</p>'),
+        ])
+        self.assertEqual(pairs, 1)
+        docs, _ = read_docs(dst)
+        self.assertRegex(docs['n.html'], r'(?s)<aside[^>]*>.*Text of the second part\..*</aside>')
+
+
+    def test_titled_cross_reference_to_a_deep_section_is_not_a_note(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<h1>Part</h1><h2>Chapter</h2><h3>Section</h3><h4>Item 2</h4><p>See item '
+                          '<a href="#s3" title="The train arrived.">3</a> below.</p>'
+                          '<h4 id="s3">Item 3</h4><p>The train arrived.</p><p>Everyone left.</p>'),
+        ])
+        self.assertEqual(pairs, 0)
+
+    def test_superscript_reference_on_a_number_is_a_note(self):
+        pairs, _, dst = self.fix([
+            ('text.html', '<p>One<a href="n.html#n_1" title="The first note."><sup>[1]</sup></a>.</p>'
+                          '<p>1914<a href="n.html#n_2" title="The second note."><sup>[2]</sup></a></p>'),
+            ('n.html', '<h1 id="n_1">1</h1><p>The first note.</p><div><a id="n_2"></a></div><p>The second note.</p>'),
+        ])
+        docs, _ = read_docs(dst)
+        self.assertNotRegex(docs['n.html'], r'(?s)<aside[^>]*n_1[^>]*>(?:(?!</aside>).)*second note')
+
+    def test_two_way_superscript_on_a_bare_number_is_a_note(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>1914<sup><a id="r1" href="notes.html#n1">1</a></sup></p>'),
+            ('notes.html', '<div id="n1"><p>The year. <a href="text.html#r1">back</a></p></div>'),
+        ])
+        self.assertEqual(pairs, 1)
+
+    def test_large_index_block_is_fast(self):
+        import time
+        n = 3000
+        index = '<div>' + ''.join('Topic %d, <a href="text.html#p%d">%d</a><br/>' % (i, i, i) for i in range(n)) + '</div>'
+        text = ''.join('<p id="p%d">Paragraph %d.</p>' % (i, i) for i in range(n))
+        start = time.time()
+        self.fix([('text.html', text), ('index.html', index)])
+        self.assertLess(time.time() - start, 10)
+
+
+    def test_doubly_superscript_fb2_note_is_a_note(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>Word<a href="n.html#n_1" title="The note text."><sup><sup>[1]</sup></sup></a>.</p>'),
+            ('n.html', '<h1 id="n_1">1</h1><p>The note text.</p>'),
+        ])
+        self.assertEqual(pairs, 1)
+
+    def test_superscript_around_a_titled_link_is_not_a_note(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>See item <sup><a href="#s3" title="The bus left.">3</a></sup>.</p>'
+                          '<h4 id="s3">Item 3</h4><p>The bus left.</p><p>Everyone stayed.</p>'),
+        ])
+        self.assertEqual(pairs, 0)
+
+
+    def test_notes_sharing_one_long_block_are_fast(self):
+        import time
+        n = 2000
+        refs = ''.join('<p>Text %d<a id="r%d" href="notes.html#n%d">%d</a>.</p>' % (i, i, i, i) for i in range(n))
+        notes = '<div>' + ''.join('<span id="n%d"><a href="text.html#r%d">%d</a> %s</span><br/>' % (i, i, i, 'x' * 40)
+                                  for i in range(n)) + '</div>'
+        start = time.time()
+        pairs, _, _ = self.fix([('text.html', refs), ('notes.html', notes)])
+        self.assertEqual(pairs, 0)
+        self.assertLess(time.time() - start, 10)
+
+    def test_marker_split_across_superscripts_is_a_note(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>Body<a id="r1" href="notes.html#n1"><sup>[</sup><sup>*</sup><sup>]</sup></a> more.</p>'),
+            ('notes.html', '<div id="n1"><p>A note. <a href="text.html#r1">back</a></p></div>'),
+        ])
+        self.assertEqual(pairs, 1)
+
+
+    def test_index_entry_into_a_page_anchor_inside_a_note_keeps_the_note(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>A<a id="r1" href="notes.html#n1">1</a> and B<a id="r2" href="notes.html#n2">2</a>.</p>'),
+            ('notes.html', '<p id="n1"><a href="text.html#r1">1</a> First note that runs <span id="page_233"></span>over a page.</p>'
+                           '<p id="n2"><a href="text.html#r2">2</a> Second note.</p>'),
+            ('index.html', '<p>Smith, John, <a href="notes.html#page_233">233</a></p>'),
+        ])
+        self.assertEqual(pairs, 2)
+
+    def test_note_with_a_nested_note_keeps_its_pop_up(self):
+        pairs, _, dst = self.fix([
+            ('text.html', '<p>A<a id="r1" href="notes.html#n1">1</a> and B<a id="r2" href="notes.html#n2">2</a>.</p>'),
+            ('notes.html', '<p id="n1"><a href="text.html#r1">1</a> Author note<a id="r3" href="#n3">*</a>.</p>'
+                           '<p id="n2"><a href="text.html#r2">2</a> Second note.</p>'
+                           '<p id="n3">Translator: see <a href="#r3">*</a> above.</p>'),
+        ])
+        docs, _ = read_docs(dst)
+        self.assertRegex(docs['notes.html'], r'<aside[^>]*id="n1"')
+
+    def test_marker_split_across_indented_superscripts_is_a_note(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>Body<a id="r1" href="notes.html#n1">\n    <sup>[</sup>\n    <sup>*</sup>\n    '
+                          '<sup>]</sup>\n    </a> more.</p>'),
+            ('notes.html', '<div id="n1"><p>A note. <a href="text.html#r1">back</a></p></div>'),
+        ])
+        self.assertEqual(pairs, 1)
+
+
+    def test_reference_id_on_a_wrapper_or_a_preceding_anchor(self):
+        # calibre's MOBI 6 input: <sup><small id><a></a></small></sup>, or <a id></a><a href>[3]</a>
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>Body<sup><small id="f1"><a href="notes.html#n1"><span>1</span></a></small></sup> and '
+                          'plain<a id="f2"></a><a href="notes.html#n2">[2]</a>.</p>'),
+            ('notes.html', '<p id="n1"><a href="text.html#f1">1</a> First note.</p>'
+                           '<p id="n2"><a href="text.html#f2">2</a> Second note.</p>'),
+        ])
+        self.assertEqual(pairs, 2)
+
+    def test_contents_built_from_the_footnote_links_is_ignored(self):
+        # calibre's Word input without heading styles lists each footnote link in the contents
+        notes = ''.join('<dl id="note_%d" class="footnote"><dt>[<a href="text.html#back_note_%d">\u2190%d</a>]</dt>'
+                        '<dd><p>Footnote %d text.</p></dd></dl>' % (i, i, i, i) for i in (1, 2))
+        docs = [('text.html', '<p>One<sup><a id="back_note_1" href="n1.html#note_1">1</a></sup> and '
+                              'two<sup><a id="back_note_2" href="n2.html#note_2">2</a></sup>.</p>'),
+                ('n1.html', notes.split('</dl>')[0] + '</dl>'), ('n2.html', notes.split('</dl>')[1] + '</dl>')]
+        pairs, _, _ = self.fix(docs, [('Unknown', 'text.html'), ('1', 'n1.html#note_1'), ('2', 'n2.html')])
+        self.assertEqual(pairs, 2)
+
+
+    def test_chapter_titled_with_a_number_keeps_its_contents_protection(self):
+        docs = [('contents.html', '<p><a id="c1" href="ch1.html#t1">1.</a> The Arrival</p>'
+                                  '<p><a id="c2" href="ch2.html#t2">2.</a> The Departure</p>')]
+        for i in (1, 2):
+            docs.append(('ch%d.html' % i, '<div><h2 id="t%d">%d</h2><p>A short poem.</p>'
+                                          '<p><a href="contents.html#c%d">Contents</a></p></div>' % (i, i, i)))
+        for toc in ([('1.', 'ch1.html#t1'), ('2.', 'ch2.html#t2')], [('1.', 'ch1.html'), ('2.', 'ch2.html')]):
+            pairs, _, _ = self.fix(docs, [('Contents', 'contents.html')] + toc)
+            self.assertEqual(pairs, 0, toc)
+
+    def test_chapter_with_its_own_superscript_footnote_stays_a_chapter(self):
+        docs = [('contents.html', '<p><a id="c1" href="ch1.html#t1">1.</a> The Arrival</p>'
+                                  '<p><a id="c2" href="ch2.html#t2">2.</a> The Departure</p>'),
+                ('ch1.html', '<div><h2 id="t1">1</h2><p>A poem<sup><a id="r1" href="#n1">1</a></sup>.</p>'
+                             '<p><a href="contents.html#c1">Contents</a></p></div><p id="n1"><a href="#r1">1</a> Its note.</p>'),
+                ('ch2.html', '<div><h2 id="t2">2</h2><p>A poem.</p><p><a href="contents.html#c2">Contents</a></p></div>')]
+        pairs, _, dst = self.fix(docs, [('Contents', 'contents.html'), ('1', 'ch1.html'), ('2', 'ch2.html')])
+        self.assertEqual(pairs, 1)
+        docs, _ = read_docs(dst)
+        self.assertNotIn('noteref', docs['contents.html'])
+
+    def test_empty_anchor_before_a_superscript_wrapper(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>Body<a id="back"></a><sup><a href="notes.html#n">1</a></sup> more.</p>'),
+            ('notes.html', '<p id="n"><a href="text.html#back">1</a> The note.</p>'),
+        ])
+        self.assertEqual(pairs, 1)
+
+
+    def test_endnote_back_links_do_not_unprotect_numbered_chapters(self):
+        docs = [('contents.html', '<p><a id="c1" href="ch1.html#t1">1</a> Poem one</p>'
+                                  '<p><a id="c2" href="ch2.html#t2">2</a> Poem two</p>')]
+        for i in (1, 2):
+            docs.append(('ch%d.html' % i, '<div class="poem"><h2 id="t%d">%d</h2><p>A poem<sup><a id="r%d" '
+                                          'href="notes.html#n%d">%d</a></sup>.</p><p><a href="contents.html#c%d">Contents</a></p>'
+                                          '</div>' % (i, i, i, i, i, i)))
+        docs.append(('notes.html', ''.join('<p id="n%d"><sup><a href="ch%d.html#r%d">%d</a></sup> Note %d.</p>'
+                                           % (i, i, i, i, i) for i in (1, 2))))
+        pairs, _, dst = self.fix(docs, [('Contents', 'contents.html'), ('1', 'ch1.html'), ('2', 'ch2.html'), ('Notes', 'notes.html')])
+        out, _ = read_docs(dst)
+        self.assertNotIn('noteref', out['contents.html'])
+        self.assertNotIn('<aside', out['ch1.html'] + out['ch2.html'])
+        self.assertEqual(count(FOOTNOTE, out), 2)
+
+    def test_single_file_with_a_link_built_contents_gets_its_notes(self):
+        docs = [('text.html', '<p>Claim<sup><a id="fnref1" href="#fn1">1</a></sup> and more<sup><a id="fnref2" href="#fn2">2</a></sup>.</p>'
+                              '<ol><li id="fn1">First note. <a href="#fnref1">\u21a9</a></li>'
+                              '<li id="fn2">Second note. <a href="#fnref2">\u21a9</a></li></ol>')]
+        pairs, _, _ = self.fix(docs, [('1', 'text.html#fn1'), ('2', 'text.html#fn2')])
+        self.assertEqual(pairs, 2)
+
+
+    def test_endnotes_before_their_chapters_in_reading_order(self):
+        # calibre's HTML input follows links, so the notes file can come before later chapters
+        pairs, _, _ = self.fix([
+            ('ch1.html', '<p>One<sup><a id="r1" href="notes.html#n1">1</a></sup>.</p>'),
+            ('notes.html', '<p id="n1"><sup><a href="ch1.html#r1">1</a></sup> Note one.</p>'
+                           '<p id="n2"><sup><a href="ch2.html#r2">2</a></sup> Note two.</p>'),
+            ('ch2.html', '<p>Two<sup><a id="r2" href="notes.html#n2">2</a></sup>.</p>'),
+        ])
+        self.assertEqual(pairs, 2)
+
+
+    def endnotes_book(self, back, ref_target='n'):
+        """ch1, notes, ch2 in reading order, as calibre's HTML input can arrange them."""
+        docs = [('ch1.html', '<p>A poem with words<sup><a id="r1" href="notes.html#%s1">1</a></sup>.</p>' % ref_target)]
+        docs.append(('notes.html', ''.join(back % {'i': i} for i in (1, 2))))
+        docs.append(('ch2.html', '<p>Another poem<sup><a id="r2" href="notes.html#%s2">2</a></sup>.</p>' % ref_target))
+        pairs, _, dst = self.fix(docs)
+        return pairs, read_docs(dst)[0] if pairs else {}
+
+    def test_plain_back_link_before_the_chapter_is_not_the_reference(self):
+        pairs, docs = self.endnotes_book('<p><a id="n%(i)d" href="ch%(i)d.html#r%(i)d">%(i)d</a>. Note %(i)d.</p>')
+        self.assertEqual(pairs, 2)
+        self.assertNotIn('<aside', docs['ch1.html'] + docs['ch2.html'])
+
+    def test_superscript_label_back_link_before_the_chapter_is_not_the_reference(self):
+        pairs, docs = self.endnotes_book('<p id="n%(i)d"><sup><a id="b%(i)d" href="ch%(i)d.html#r%(i)d">%(i)d</a></sup> Note %(i)d.</p>',
+                                         ref_target='b')
+        self.assertEqual(pairs, 2)
+        self.assertNotIn('<aside', docs['ch1.html'] + docs['ch2.html'])
+
+    def test_back_link_to_a_whole_paragraph_is_not_a_reference(self):
+        pairs, _, dst = self.fix([
+            ('chapter.html', '<p>Intro.</p><p id="p">Chapter prose<sup><a href="notes.html#n">1</a></sup> and more.</p>'),
+            ('notes.html', '<p><a id="n" href="chapter.html#p">1</a> The note.</p>'),
+        ], [('Chapter', 'chapter.html')])
+        docs = read_docs(dst)[0] if pairs else {'chapter.html': ''}
+        self.assertNotIn('<aside', docs['chapter.html'])
+
+    def test_back_link_with_an_id_before_the_chapter(self):
+        pairs, _, _ = self.fix([
+            ('notes.html', '<h1>Notes</h1><p id="nn">The note. <a id="n" href="chapter.html#r">Back</a></p>'),
+            ('chapter.html', '<p>Text<sup><a id="r" href="notes.html#n">1</a></sup> more.</p>'),
+        ], [('Chapter', 'chapter.html')])
+        self.assertEqual(pairs, 1)
+
+    def test_endnote_back_link_to_a_poem_start_keeps_its_protection(self):
+        docs = [('contents.html', '<p><a id="c1" href="ch1.html#t1">1</a> Poem one</p><p><a id="c2" href="ch2.html#t2">2</a> Poem two</p>')]
+        for i in (1, 2):
+            docs.append(('ch%d.html' % i, '<div class="poem"><h2 id="t%d">%d</h2><p>A poem<sup><a id="r%d" href="notes.html#n%d">%d</a>'
+                                          '</sup>.</p><p><a href="contents.html#c%d">Contents</a></p></div>' % (i, i, i, i, i, i)))
+        docs.append(('notes.html', ''.join('<p id="n%d"><sup><a href="ch%d.html#t%d">%d</a></sup> Note %d.</p>' % (i, i, i, i, i)
+                                           for i in (1, 2))))
+        pairs, _, dst = self.fix(docs, [('Contents', 'contents.html'), ('1', 'ch1.html'), ('2', 'ch2.html'), ('Notes', 'notes.html')])
+        out = read_docs(dst)[0] if pairs else {'ch1.html': '', 'ch2.html': '', 'contents.html': ''}
+        self.assertNotIn('<aside', out['ch1.html'] + out['ch2.html'])
+        self.assertNotIn('noteref', out['contents.html'])
+
+
+    def test_css_styled_reference_with_a_superscript_label(self):
+        ep = 'xmlns:epub="http://www.idpf.org/2007/ops"'
+        for ref in ('<a id="r1" class="fn" href="notes.html#f1">1</a>',
+                    '<a id="r1" class="fn" epub:type="noteref" %s href="notes.html#f1">1</a>' % ep):
+            pairs, _, dst = self.fix([
+                ('ch1.html', '<h2>1</h2><p>A short poem, number 1, with words.%s</p>' % ref),
+                ('notes.html', '<h1>Notes</h1><p><sup><a id="f1" href="ch1.html#r1">1</a></sup> Note on poem 1.</p>'),
+            ], [('One', 'ch1.html#x')])
+            docs = read_docs(dst)[0]
+            self.assertNotIn('<aside', docs['ch1.html'], ref)
+            self.assertIn('<aside', docs['notes.html'], ref)
+
+    def test_plain_reference_with_a_superscript_label_and_no_back_id(self):
+        pairs, _, _ = self.fix([
+            ('ch1.html', '<p>Text<a id="r1" href="notes.html#n1">[1]</a> more.</p>'),
+            ('notes.html', '<h1>Notes</h1><p id="n1"><sup><a href="ch1.html#r1">1</a></sup> Note.</p>'),
+        ], [('One', 'ch1.html#x')])
+        self.assertEqual(pairs, 1)
+
+    def test_trailing_note_link_to_a_poem_start_keeps_its_protection(self):
+        ep = 'xmlns:epub="http://www.idpf.org/2007/ops"'
+        for note in ('<aside epub:type="footnote" %s><p>A note about the first poem. <sup><a href="ch1.html#t1">1</a></sup></p></aside>' % ep,
+                     '<p id="n1">A note about the first poem. <sup><a href="ch1.html#t1">1</a></sup></p>'):
+            docs = [('contents.html', '<p><a id="c1" href="ch1.html#t1">1</a> Poem one</p>'),
+                    ('ch1.html', '<div class="poem"><h2 id="t1">1</h2><p>Verse.</p><p><a href="contents.html#c1">Contents</a></p></div>'),
+                    ('notes.html', note)]
+            src, dst = self.path('in.epub'), self.path('out.epub')
+            make_epub(src, docs, [('Contents', 'contents.html'), ('1', 'ch1.html'), ('Notes', 'notes.html')])
+            footnotes.fix_file(src, dst, log=lambda m: None)
+            if os.path.exists(dst):
+                out = read_docs(dst)[0]
+                self.assertNotIn('noteref', out['contents.html'], note)
+                self.assertNotIn('<aside', out['ch1.html'], note)
+                os.remove(dst)
+
+    def test_plain_back_link_with_an_id_and_a_plain_reference(self):
+        pairs, _, _ = self.fix([
+            ('notes.html', '<h1>Notes</h1><p id="nn">The note. <a id="n" href="chapter.html#r">Back</a></p>'),
+            ('chapter.html', '<p>Text<a id="r" href="notes.html#n">[1]</a> more.</p>'),
+        ], [('Chapter', 'chapter.html')])
+        self.assertEqual(pairs, 1)
+
+    def test_image_before_a_reference_is_content(self):
+        docs = [('text.html', '<p><img src="plate.jpg" alt="Plate"/><sup><a id="r" href="notes.html#n">1</a></sup></p>'),
+                ('notes.html', '<h1>Credits</h1><p id="n"><a href="text.html#r">1</a> Photo credit.</p>')]
+        pairs, _, _ = self.fix(docs, [('Text', 'text.html'), ('1', 'notes.html#n')])
+        self.assertEqual(pairs, 1)
+
+    def test_comment_before_prose_does_not_make_a_label(self):
+        pairs, _, dst = self.fix([
+            ('ch1.html', '<h1>One</h1><p>Opening.</p><p><!-- p. 12 -->Chapter prose<sup><a id="r1" href="notes.html#f1">1</a>'
+                         '</sup> more.</p>'),
+            ('notes.html', '<h1>Notes</h1><p>The note text. <sup><a id="f1" href="ch1.html#r1">1</a></sup></p>'),
+        ])
+        docs = read_docs(dst)[0] if pairs else {'ch1.html': ''}
+        self.assertNotIn('<aside', docs['ch1.html'])
+
+
+    def test_declared_noteref_decides_a_symmetric_pair(self):
+        ep = 'xmlns:epub="http://www.idpf.org/2007/ops"'
+        pairs, _, dst = self.fix([
+            ('notes.html', '<h1>Notes</h1><p>The note text <a id="f1" href="ch.html#r1">[1]</a> here.</p>'),
+            ('ch.html', '<p>Text <a id="r1" epub:type="noteref" %s href="notes.html#f1">[1]</a> more.</p>' % ep),
+        ], [('Chapter', 'ch.html')])
+        docs = read_docs(dst)[0] if pairs else {'ch.html': '', 'notes.html': ''}
+        self.assertNotIn('<aside', docs['ch.html'])
+        self.assertIn('<aside', docs['notes.html'])
+
+
+    def test_poem_with_its_id_on_the_wrapper_keeps_its_protection(self):
+        docs = [('contents.html', '<p><a id="c1" href="ch1.html#t1">1</a> Poem one</p>'),
+                ('ch1.html', '<div class="poem" id="t1"><h2>1</h2><p>Verse.</p><p><a href="contents.html#c1">Contents</a></p></div>'),
+                ('notes.html', '<p id="n1">A note about the first poem. <sup><a href="ch1.html#t1">1</a></sup></p>')]
+        src, dst = self.path('in.epub'), self.path('out.epub')
+        make_epub(src, docs, [('Contents', 'contents.html'), ('1', 'ch1.html'), ('Notes', 'notes.html')])
+        footnotes.fix_file(src, dst, log=lambda m: None)
+        if os.path.exists(dst):
+            out = read_docs(dst)[0]
+            self.assertNotIn('noteref', out['contents.html'])
+            self.assertNotIn('<aside', out['ch1.html'])
+
+    def test_figure_does_not_make_its_section_a_note(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<section><h2>Intro</h2><p>See Figure <a id="ref" href="#plate">1</a> for detail.</p></section>'
+                          '<section id="analysis"><h2 id="h">Analysis</h2><p>Prose before.</p>'
+                          '<figure id="plate"><img src="p.jpg" alt=""/><figcaption>A plate. <a href="#ref">Back</a></figcaption></figure>'
+                          '<p>Prose after.</p></section>'),
+        ], [('Analysis', 'text.html#h')])
+        self.assertEqual(pairs, 0)
+
+    def test_word_reference_opening_its_paragraph_is_a_note(self):
+        notes = ''.join('<dl id="note_%d" class="footnote"><dt>[<a href="text.html#back_note_%d">\u2190%d</a>]</dt>'
+                        '<dd><p>Footnote %d text.</p></dd></dl>' % (i, i, i, i) for i in (1, 2))
+        docs = [('text.html', '<p><sup><a id="back_note_1" href="notes.html#note_1">1</a></sup> opens the paragraph.</p>'
+                              '<p>Inside prose<sup><a id="back_note_2" href="notes.html#note_2">2</a></sup>.</p>'),
+                ('notes.html', notes)]
+        pairs, _, _ = self.fix(docs, [('Unknown', 'text.html'), ('1', 'notes.html#note_1'), ('2', 'notes.html#note_2')])
+        self.assertEqual(pairs, 2)
+
+    def test_label_id_in_a_list_item_takes_the_whole_item(self):
+        pairs, _, dst = self.fix([
+            ('text.html', '<p>Text<sup><a id="r" href="notes.html#n">1</a></sup> more.</p>'),
+            ('notes.html', '<ol><li><p><a id="n" href="text.html#r">1</a> First paragraph.</p><p>Second paragraph.</p></li></ol>'),
+        ])
+        self.assertEqual(pairs, 1)
+        docs = read_docs(dst)[0]
+        self.assertRegex(docs['notes.html'], r'(?s)<li[^>]*footnote[^>]*>.*Second paragraph\..*</li>')
+
+    def test_note_ids_on_headings_with_a_link_built_contents(self):
+        docs = [('index.html', '<p>Claim<sup><a id="r1" href="notes.html#fn1">1</a></sup> and more<sup><a id="r2" '
+                               'href="notes.html#fn2">2</a></sup>.</p>'),
+                ('notes.html', ''.join('<div class="fn"><h4 id="fn%d"><a href="index.html#r%d">%d</a></h4><p>Note %d.</p></div>'
+                                       % (i, i, i, i) for i in (1, 2)))]
+        pairs, _, _ = self.fix(docs, [('Text', 'index.html'), ('1', 'notes.html'), ('2', 'notes.html#fn2')])
+        self.assertEqual(pairs, 2)
+
+    def test_superscript_back_arrow_does_not_outrank_a_plain_reference(self):
+        pairs, _, _ = self.fix([
+            ('ch1.html', '<p>Text<a id="r1" href="notes.html#n1">[1]</a> more.</p>'),
+            ('notes.html', '<h1>Notes</h1><p id="n1">Note. <a href="ch1.html#r1"><sup>\u21a9</sup></a></p>'),
+        ], [('One', 'ch1.html#x')])
+        self.assertEqual(pairs, 1)
+
+
+    def test_name_anchor_references_with_a_link_built_contents(self):
+        docs = [('index.html', '<h1>An essay</h1><p>Claim<a id="r1" href="#f1"><sup>1</sup></a> and more'
+                               '<a id="r2" href="#f2"><sup>2</sup></a>.</p>'
+                               '<p><a id="f1" href="#r1">1</a>. The first footnote.</p>'
+                               '<p><a id="f2" href="#r2">2</a>. The second footnote.</p>')]
+        pairs, _, _ = self.fix(docs, [('1', 'index.html#f1'), ('2', 'index.html#f2')])
+        self.assertEqual(pairs, 2)
+
+    def test_contents_with_numbers_after_the_titles_protects_the_poems(self):
+        docs = [('contents.html', '<p>Poem one <a id="c1" href="ch1.html#t1">1</a></p>')]
+        for chapter in ('<div class="poem"><h2 id="t1">1</h2><p>Verse.</p><p><a href="contents.html#c1">Contents</a></p></div>',
+                        '<div class="poem" id="t1"><h2>1</h2><p>Verse.</p><p><a href="contents.html#c1">Contents</a></p></div>'):
+            book = docs + [('ch1.html', chapter),
+                           ('notes.html', '<p>A note about the first poem. <sup><a href="ch1.html#t1">1</a></sup></p>')]
+            src, dst = self.path('in.epub'), self.path('out.epub')
+            make_epub(src, book, [('Contents', 'contents.html'), ('1', 'ch1.html'), ('Notes', 'notes.html')])
+            footnotes.fix_file(src, dst, log=lambda m: None)
+            if os.path.exists(dst):
+                out = read_docs(dst)[0]
+                self.assertNotIn('<aside', out['ch1.html'], chapter)
+                os.remove(dst)
+
+    def test_numbered_section_with_a_figure_is_not_a_note(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<section><h2>Intro</h2><p>See Figure <a id="ref" href="#plate">1</a> for detail.</p></section>'
+                          '<section id="analysis"><h2 id="h">2</h2><p>Prose before.</p>'
+                          '<figure id="plate"><img src="p.jpg" alt=""/><figcaption>A plate. <a href="#ref">Back</a></figcaption></figure>'
+                          '<p>Prose after.</p></section>'),
+        ], [('2', 'text.html#h')])
+        self.assertEqual(pairs, 0)
+
+    def test_opening_plain_reference_to_a_declared_note(self):
+        ep = 'xmlns:epub="http://www.idpf.org/2007/ops"'
+        pairs, _, _ = self.fix([
+            ('text.html', '<p><a id="r" href="notes.html#n">[1]</a> Opening words of a paragraph.</p>'),
+            ('notes.html', '<aside id="n" epub:type="footnote" %s><p><a href="text.html#r">1</a> The note.</p></aside>' % ep),
+        ])
+        self.assertEqual(pairs, 1)
+
+    def test_empty_anchor_before_a_numbered_label_heading(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>Body<sup><a id="r" href="notes.html#n">1</a></sup>.</p>'),
+            ('notes.html', '<section><a id="n"></a><h3><a href="text.html#r">1</a></h3><p>The note.</p></section>'),
+        ])
+        self.assertEqual(pairs, 1)
+
+
+    def test_calibre_generated_contents_page_does_not_protect_note_entries(self):
+        notes = ''.join('<dl id="note_%d" class="footnote"><dt>[<a href="text.html#back_note_%d">\u2190%d</a>]</dt>'
+                        '<dd><p>Footnote %d text.</p></dd></dl>' % (i, i, i, i) for i in (1, 2))
+        docs = [('text.html', '<p>One<sup><a id="back_note_1" href="notes.html#note_1">1</a></sup> and '
+                              'two<sup><a id="back_note_2" href="notes.html#note_2">2</a></sup>.</p>'),
+                ('notes.html', notes),
+                ('toc.html', '<ul><li><a href="notes.html#note_1">1</a></li><li><a href="notes.html#note_2">2</a></li></ul>')]
+        src, dst = self.path('in.epub'), self.path('out.epub')
+        make_epub(src, docs, [('Text', 'text.html'), ('1', 'notes.html#note_1'), ('2', 'notes.html#note_2')])
+        with zipfile.ZipFile(src) as z:
+            files = {n: z.read(n) for n in z.namelist()}
+        files['toc.html'] = files['toc.html'].replace(b'<body>', b'<body id="calibre_generated_inline_toc">')
+        with zipfile.ZipFile(src, 'w') as z:
+            for n, data in files.items():
+                z.writestr(n, data, compress_type=zipfile.ZIP_STORED if n == 'mimetype' else zipfile.ZIP_DEFLATED)
+        self.assertEqual(footnotes.fix_file(src, dst, log=lambda m: None)[0], 2)
+
+    def test_note_with_a_table_inside_is_a_note(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>Body<sup><a id="r" href="notes.html#n">1</a></sup>.</p>'),
+            ('notes.html', '<section id="n"><h3><a href="text.html#r">1</a></h3><p>The note.</p>'
+                           '<table><tr><td>1914</td><td>12</td></tr></table></section>'),
+        ])
+        self.assertEqual(pairs, 1)
+
+
+    # A Kindle ignores footnote markup in sideloaded books and shows a note from its target up to the next link,
+    # so notes are reshaped the way Amazon's guidelines show them: the number first, as the link back.
+
+    def tidy(self, notes_html, text_html=None):
+        text_html = text_html or '<p>Body<sup><a id="r1" href="notes.html#n1">[1]</a></sup> and more<sup><a id="r2" href="notes.html#n2">[2]</a></sup>.</p>'
+        pairs, _, dst = self.fix([('text.html', text_html), ('notes.html', notes_html)])
+        return pairs, (read_docs(dst)[0]['notes.html'] if pairs else '')
+
+    def test_number_heading_and_word_back_link_become_a_leading_number_link(self):
+        pairs, notes = self.tidy('<h1>1</h1><div id="n1"><p>First note.</p><p><a href="text.html#r1">Вернуться</a></p></div>'
+                                 '<h1>2</h1><div id="n2"><p>Second note.</p><p><a href="text.html#r2">Back</a></p></div>')
+        self.assertEqual(pairs, 2)
+        self.assertNotIn('<h1', notes)
+        self.assertNotIn('Вернуться', notes)
+        self.assertNotIn('Back', notes)
+        self.assertRegex(notes, r'<aside[^>]*id="n1"[^>]*><p><a href="text.html#r1">1</a>\. First note\.</p></aside>')
+
+    def test_heading_ids_survive_as_anchors(self):
+        _, notes = self.tidy('<h1 id="toc1"><a id="toc1b"></a>1</h1><div id="n1"><p>First note. <a href="text.html#r1">^</a></p></div>'
+                             '<h1>2</h1><div id="n2"><p>Second note. <a href="text.html#r2">^</a></p></div>')
+        self.assertIn('id="toc1"', notes)
+        self.assertIn('id="toc1b"', notes)
+
+    def test_inline_back_link_at_the_end_is_dropped(self):
+        _, notes = self.tidy('<div id="n1"><p>First note (нем.)<a href="text.html#r1">Вернуться</a></p></div>'
+                             '<div id="n2"><p>Second note.<a href="text.html#r2">Вернуться</a></p></div>')
+        self.assertNotIn('Вернуться', notes)
+        self.assertIn('First note (нем.)', notes)
+
+    def test_number_label_is_kept_and_a_second_run_changes_nothing(self):
+        pairs, _, dst = self.fix([
+            ('text.html', '<p>Body<sup><a id="r1" href="notes.html#n1">1</a></sup>.</p>'),
+            ('notes.html', '<div id="n1"><p><a href="text.html#r1">1</a>. The note.</p></div>'),
+        ])
+        self.assertEqual(pairs, 1)
+        self.assertIn('<a href="text.html#r1">1</a>. The note.', read_docs(dst)[0]['notes.html'])
+        again = self.path('again.epub')
+        self.assertEqual(footnotes.fix_file(dst, again, log=lambda m: None), (0, 0))
+
+    def test_reference_without_an_id_gets_one_for_the_number_link(self):
+        pairs, _, dst = self.fix([
+            ('text.html', '<p>Word<a href="n1.html#n_1" title="The note text."><sup>[1]</sup></a>.</p>'),
+            ('n1.html', '<h1 id="n_1">1</h1><p>The note text.</p>'),
+        ])
+        docs = read_docs(dst)[0]
+        rid = re.search(r'<a [^>]*id="([^"]+)"[^>]*noteref|<a [^>]*noteref[^>]*id="([^"]+)"', docs['text.html'])
+        self.assertIsNotNone(rid)
+        self.assertIn('href="text.html#%s"' % (rid.group(1) or rid.group(2)), docs['n1.html'])
+
+    def test_second_paragraph_of_a_note_stays_in_the_note(self):
+        _, notes = self.tidy('<h1>1</h1><div id="n1"><p>First paragraph.</p><p>Second paragraph.</p>'
+                             '<p><a href="text.html#r1">Back</a></p></div>'
+                             '<h1>2</h1><div id="n2"><p>Other.</p><p><a href="text.html#r2">Back</a></p></div>')
+        self.assertRegex(notes, r'(?s)<aside[^>]*id="n1"[^>]*>.*First paragraph\..*Second paragraph\..*</aside>')
+
+    def test_book_marked_by_an_earlier_version_is_tidied(self):
+        ep = 'xmlns:epub="http://www.idpf.org/2007/ops"'
+        pairs, notes = self.tidy('<h1>1</h1><aside id="n1" epub:type="footnote" %s><p>First.</p><p><a href="text.html#r1">Back</a></p></aside>'
+                                 '<h1>2</h1><aside id="n2" epub:type="footnote" %s><p>Second.</p><p><a href="text.html#r2">Back</a></p></aside>' % (ep, ep),
+                                 '<p>Body<sup><a id="r1" epub:type="noteref" %s href="notes.html#n1">[1]</a></sup> and '
+                                 'more<sup><a id="r2" epub:type="noteref" %s href="notes.html#n2">[2]</a></sup>.</p>' % (ep, ep))
+        self.assertEqual(pairs, 2)
+        self.assertNotIn('Back', notes)
+        self.assertNotIn('<h1', notes)
+
+
+    def tidy_twice(self, docs, toc=None):
+        """Fix the book, check a second run changes nothing, and return the first run's pairs and documents."""
+        pairs, _, dst = self.fix(docs, toc)
+        again = self.path('again.epub')
+        if pairs:
+            self.assertEqual(footnotes.fix_file(dst, again, log=lambda m: None), (0, 0))
+        return pairs, (read_docs(dst)[0] if pairs else {})
+
+    def test_back_link_that_carries_the_note_id_keeps_the_id(self):
+        pairs, docs = self.tidy_twice([
+            ('chapter.html', '<p>Text<sup><a id="r" href="notes.html#n">1</a></sup> more.</p>'),
+            ('notes.html', '<h1>Notes</h1><p id="nn">The note. <a id="n" href="chapter.html#r">Back</a></p>'),
+        ], [('Chapter', 'chapter.html')])
+        self.assertEqual(pairs, 1)
+        self.assertIn('id="n"', docs['notes.html'])
+        self.assertNotIn('Back', docs['notes.html'])
+
+    def test_word_label_with_an_arrow_stays_the_label(self):
+        notes = ''.join('<dl id="note_%d" class="footnote"><dt>[<a href="text.html#back_note_%d">\u2190%d</a>]</dt>'
+                        '<dd><p>Footnote %d text.</p></dd></dl>' % (i, i, i, i) for i in (1, 2))
+        pairs, docs = self.tidy_twice([
+            ('text.html', '<p>One<sup><a id="back_note_1" href="notes.html#note_1">1</a></sup> and '
+                          'two<sup><a id="back_note_2" href="notes.html#note_2">2</a></sup>.</p>'),
+            ('notes.html', notes)])
+        self.assertEqual(pairs, 2)
+        self.assertIn('\u21901</a>]', docs['notes.html'])
+        self.assertNotIn('[]', docs['notes.html'])
+
+    def test_generated_reference_ids_are_unique(self):
+        pairs, docs = self.tidy_twice([
+            ('text.html', '<p>A<a href="a.html#n" title="Ibid."><sup>[1]</sup></a> and B<a href="b.html#n" title="Ibid."><sup>[2]</sup></a>.</p>'),
+            ('a.html', '<h1 id="n">1</h1><p>Ibid.</p>'), ('b.html', '<h1 id="n">2</h1><p>Ibid.</p>'),
+        ])
+        ids = re.findall(r' id="([^"]+)"', docs['text.html'])
+        self.assertEqual(len(ids), len(set(ids)))
+
+    def test_back_link_inside_the_text_is_kept(self):
+        pairs, docs = self.tidy_twice([
+            ('text.html', '<p>Body<sup><a id="r1" href="notes.html#n1">1</a></sup>.</p>'),
+            ('notes.html', '<div id="n1"><p>See <a href="text.html#r1">the original passage</a> for the full quotation.</p></div>'),
+        ])
+        self.assertIn('the original passage', docs['notes.html'])
+
+    def test_image_beside_a_back_link_is_kept(self):
+        pairs, docs = self.tidy_twice([
+            ('text.html', '<p>Body<sup><a id="r1" href="notes.html#n1">1</a></sup>.</p>'),
+            ('notes.html', '<div id="n1"><p>Signed:</p><p><img src="s.png" alt="Signature"/><a href="text.html#r1">Back</a></p></div>'),
+        ])
+        self.assertIn('<img', docs['notes.html'])
+
+    def test_text_directly_in_the_note_gets_the_number_first(self):
+        pairs, docs = self.tidy_twice([
+            ('text.html', '<p>Body<sup><a id="r" href="notes.html#n">1</a></sup>.</p>'),
+            ('notes.html', '<div id="n">First sentence.<p>Second sentence. <a href="text.html#r">Back</a></p></div>'),
+        ])
+        self.assertRegex(docs['notes.html'], r'<aside[^>]*><a href="text.html#r">1</a>\. First sentence\.')
+
+    def test_note_opening_with_a_citation_link_gets_the_number_first(self):
+        pairs, docs = self.tidy_twice([
+            ('text.html', '<p>Body<sup><a id="r1" href="notes.html#n1">1</a></sup>.</p>'),
+            ('notes.html', '<div id="n1"><p><a href="http://archive.example/cat">Archive catalogue</a>, item 4. '
+                           '<a href="text.html#r1">Back</a></p></div>'),
+        ])
+        self.assertRegex(docs['notes.html'], r'<a href="text.html#r1">1</a>[^<]*<a href="http://archive.example/cat">')
+
+    def test_number_heading_opening_the_note_is_folded(self):
+        pairs, docs = self.tidy_twice([
+            ('text.html', '<p>A<sup><a id="r1" href="notes.html#n1">1</a></sup> and B<sup><a id="r2" href="notes.html#n2">2</a></sup>.</p>'),
+            ('notes.html', '<div id="n1"><h3>1</h3><p>One. <a href="text.html#r1">Back</a></p></div>'
+                           '<div id="n2"><h3>2</h3><p>Two. <a href="text.html#r2">Back</a></p></div>'),
+        ])
+        self.assertNotIn('<h3', docs['notes.html'])
+        self.assertEqual(docs['notes.html'].count('>1</a>'), 1)
+
+    def test_word_label_from_the_reference_is_stable(self):
+        for marker in ('A', 'Footnote 1'):
+            ep = 'xmlns:epub="http://www.idpf.org/2007/ops"'
+            pairs, docs = self.tidy_twice([
+                ('text.html', '<p>Body<sup><a id="r1" epub:type="noteref" %s href="notes.html#n1">%s</a></sup>.</p>' % (ep, marker)),
+                ('notes.html', '<div id="n1"><p>One. <a href="text.html#r1">Back</a></p></div>'),
+            ])
+            self.assertNotIn('. .', docs['notes.html'], marker)
+
+    def test_plain_number_at_the_start_is_linked_not_repeated(self):
+        pairs, docs = self.tidy_twice([
+            ('text.html', '<p>Body<sup><a id="r1" href="notes.html#n1">1</a></sup>.</p>'),
+            ('notes.html', '<p id="n1">1. One. <a href="text.html#r1">Back</a></p>'),
+        ])
+        self.assertRegex(docs['notes.html'], r'<a href="text.html#r1">1\.</a> One\.')
+        self.assertNotIn('1. 1.', docs['notes.html'])
+
+
+    def test_note_that_is_only_its_back_link_keeps_its_text(self):
+        pairs, docs = self.tidy_twice([
+            ('text.html', '<p>Body<sup><a id="r1" href="notes.html#n1">1</a></sup>.</p>'),
+            ('notes.html', '<div id="n1"><p><a href="text.html#r1">1. The whole note text.</a></p></div>'),
+        ])
+        self.assertEqual(pairs, 1)
+        self.assertIn('The whole note text.', docs['notes.html'])
+
+    def test_number_link_at_the_end_moves_to_the_start(self):
+        pairs, docs = self.tidy_twice([
+            ('text.html', '<p>Body<sup><a id="r1" href="notes.html#n1">[1]</a></sup>.</p>'),
+            ('notes.html', '<div id="n1"><p>One.</p><p><a href="text.html#r1">[1]</a></p></div>'),
+        ])
+        self.assertRegex(docs['notes.html'], r'<aside[^>]*><p><a href="text.html#r1">1</a>\. One\.</p></aside>')
+
+    def test_text_after_an_empty_anchor_gets_the_number_first(self):
+        pairs, docs = self.tidy_twice([
+            ('text.html', '<p>Body<sup><a id="r1" href="notes.html#n1">1</a></sup>.</p>'),
+            ('notes.html', '<div id="n1"><p><a id="x"></a>One. <a href="text.html#r1">Back</a></p></div>'),
+        ])
+        self.assertRegex(docs['notes.html'], r'<a id="x"\s*/?>(</a>)?<a href="text.html#r1">1</a>\. One\.')
+
+
+    def one_note(self, note, text='<p>Body<sup><a id="r1" href="notes.html#n1">1</a></sup>.</p>'):
+        return self.tidy_twice([('text.html', text), ('notes.html', note)])
+
+    def test_note_cited_twice_gets_one_number_link(self):
+        pairs, docs = self.tidy_twice([
+            ('text.html', '<p>A<sup><a id="r1" href="notes.html#n1">1</a></sup> and again<sup><a id="r1b" href="notes.html#n1">1</a></sup>.</p>'),
+            ('notes.html', '<div id="n1"><p>The note. <a href="text.html#r1">Back</a> <a href="text.html#r1b">Back</a></p></div>'),
+        ])
+        self.assertEqual(len(re.findall(r'<a href="text.html#r1b?">', docs['notes.html'])), 1)
+        self.assertNotIn('Back', docs['notes.html'])
+
+    def test_number_goes_before_nested_formatting(self):
+        _, docs = self.one_note('<p id="n1"><b><i>Ibid.</i></b>, p. 23. <a href="text.html#r1">Back</a></p>')
+        self.assertIn('<a href="text.html#r1">1</a>. <b><i>Ibid.</i></b>, p. 23.', docs['notes.html'])
+
+    def test_note_after_a_target_anchor_that_is_only_its_link_keeps_its_text(self):
+        _, docs = self.one_note('<p id="n1"><a id="x1"></a><a href="text.html#r1">1. Ibid., p. 23.</a></p>')
+        self.assertIn('1. Ibid., p. 23.', docs['notes.html'])
+
+    def test_heading_id_anchor_does_not_expose_the_note_link(self):
+        _, docs = self.one_note('<h3 id="h1">1</h3><div id="n1"><p><a href="text.html#r1">Ibid., p. 23.</a></p></div>')
+        self.assertIn('Ibid., p. 23.', docs['notes.html'])
+        self.assertIn('id="h1"', docs['notes.html'])
+
+    def test_number_never_goes_inside_another_link(self):
+        _, docs = self.one_note('<div id="n1"><p><a href="http://archive.example/cat"><i>Archive catalogue</i></a>, item 4.</p>'
+                                '<p><a href="text.html#r1">Back</a></p></div>')
+        self.assertIn('<p><a href="text.html#r1">1</a>. <a href="http://archive.example/cat"><i>', docs['notes.html'])
+
+    def test_number_goes_before_an_opening_image(self):
+        _, docs = self.one_note('<p id="n1"><img src="s.png" alt="x"/> Caption text. <a href="text.html#r1">Back</a></p>')
+        self.assertRegex(docs['notes.html'], r'<a href="text.html#r1">1</a>\. <img')
+
+    def test_ids_of_removed_links_stay_before_the_note_text(self):
+        pairs, docs = self.tidy_twice([
+            ('chapter.html', '<p>Text<sup><a id="r" href="notes.html#n">1</a></sup> more.</p>'),
+            ('notes.html', '<h1>Notes</h1><p id="nn">The note. <a id="n" href="chapter.html#r">Back</a></p>'),
+        ], [('Chapter', 'chapter.html')])
+        self.assertRegex(docs['notes.html'], r'<a id="n"\s*/?>(</a>)?<a href="chapter.html#r">1</a>\. The note\.')
+
+    def test_back_link_after_a_note_without_a_full_stop_goes(self):
+        for note in ('<div id="n1"><p>\u0421\u043c. \u0441. 45</p>\n<p><a href="text.html#r1">\u0412\u0435\u0440\u043d\u0443\u0442\u044c\u0441\u044f</a></p></div>',
+                     '<p id="n1">Good morning <a href="text.html#r1">Back</a></p>',
+                     '<p id="n1">Good morning <a href="text.html#r1">\u21a9</a></p>'):
+            _, docs = self.one_note(note)
+            self.assertEqual(docs['notes.html'].count('href="text.html#r1"'), 1, note)
+
+    def test_text_after_a_comment_is_kept(self):
+        _, docs = self.one_note('<div id="n1"><p>First line.</p><p><!--editor-->Second line. <a href="text.html#r1">Back</a></p></div>')
+        self.assertIn('Second line.', docs['notes.html'])
+
+    def test_other_number_headings_stay(self):
+        pairs, docs = self.tidy_twice([
+            ('text.html', '<p>A<sup><a id="r1" href="notes.html#n1">1</a></sup> and B<sup><a id="r2" href="notes.html#n2">2</a></sup>.</p>'),
+            ('notes.html', '<h2 id="ch3">3</h2><h3>1</h3><div id="n1"><p>One. <a href="text.html#r1">Back</a></p></div>'
+                           '<h3>2</h3><div id="n2"><h4>2</h4><p>Two. <a href="text.html#r2">Back</a></p></div>'),
+        ])
+        self.assertIn('<h2 id="ch3">3</h2>', docs['notes.html'])
+        self.assertNotIn('<h3', docs['notes.html'])
+        self.assertNotIn('<h4', docs['notes.html'])
+
+    def test_plain_number_needs_a_word_boundary_and_keeps_its_space(self):
+        _, docs = self.one_note('<p id="n1">1 First definition. <a href="text.html#r1">Back</a></p>')
+        self.assertIn('<a href="text.html#r1">1</a> First definition.', docs['notes.html'])
+        _, docs = self.one_note('<p id="n1">1914 was the year. <a href="text.html#r1">Back</a></p>')
+        self.assertIn('<a href="text.html#r1">1</a>. 1914 was the year.', docs['notes.html'])
+
+    def test_several_back_links_go_in_one_run(self):
+        _, docs = self.one_note('<p id="n1">The note. <a id="b1" href="text.html#r1">\u2191</a> <a id="b2" href="text.html#r1">Back</a></p>')
+        self.assertNotIn('Back', docs['notes.html'])
+        self.assertNotIn('\u2191', docs['notes.html'])
+        self.assertEqual(docs['notes.html'].count('id="b1"'), 1)
+        self.assertEqual(docs['notes.html'].count('id="b2"'), 1)
+
+    def test_shared_holder_ids_are_not_duplicated(self):
+        _, docs = self.one_note('<div id="n1"><p>The note.</p><p><a id="bk1" href="text.html#r1">\u21a9</a> '
+                                '<a id="bk1b" href="text.html#r1">\u21a9</a></p></div>')
+        self.assertEqual(docs['notes.html'].count('id="bk1"'), 1)
+        self.assertEqual(docs['notes.html'].count('id="bk1b"'), 1)
+
+
+    def test_back_link_after_an_image_that_holds_all_the_words_stays(self):
+        _, docs = self.one_note('<p id="n1"><img src="s.png" alt=""/><a href="text.html#r1">Ibid.</a></p>')
+        self.assertIn('Ibid.', docs['notes.html'])
+
+    def test_number_goes_before_the_first_words_between_anchors(self):
+        _, docs = self.one_note('<p id="n1"><a id="x"></a>One. <a id="y"></a>Two. <a href="text.html#r1">Back</a></p>')
+        self.assertRegex(docs['notes.html'], r'<a href="text.html#r1">1</a>\. One\. <a id="y"')
+
+
+    def test_label_wrapped_in_bracket_spans_is_the_opening_link(self):
+        ep = 'xmlns:epub="http://www.idpf.org/2007/ops"'
+        pairs, docs = self.tidy_twice([
+            ('text.html', '<p>Text<a href="notes.html#fn1" id="fnref1" epub:type="noteref" %s>[1]</a>.</p>' % ep),
+            ('notes.html', '<aside id="fn1" epub:type="footnote" %s><span class="label"><span>[</span>'
+                           '<a href="text.html#fnref1">1</a><span>]</span></span><p>The note.</p></aside>' % ep),
+        ])
+        self.assertEqual(pairs, 0)  # already in the shape a Kindle reads
+
+
+    def test_note_shape_grid(self):
+        """Every combination of how a note opens and ends, with one or two references, comes out with the note's
+        own words inside it, its number link first, no back link left, and a stable second run."""
+        from lxml import etree
+        openings = {
+            'plain': ('', '<p>{w} rest{dot}{end}</p>'),
+            'anchor': ('', '<p><a id="t{i}"></a>{w} rest{dot}{end}</p>'),
+            'image': ('', '<p><img src="i.png" alt=""/> {w} rest{dot}{end}</p>'),
+            'citation': ('', '<p><a href="http://x.example/{i}"><i>{w}</i></a>, rest{dot}{end}</p>'),
+            'only-citation': ('', '<p><a href="http://x.example/{i}">{w} 2001</a>{dot}{end}</p>'),
+            'only-url': ('', '<p><a href="https://example.com/{w}">https://example.com/{w}</a>{end}</p>'),
+            'number-then-link': ('', '<p>{i}. <a href="http://x.example/{i}">{w}, p. 23</a>{dot}{end}</p>'),
+            'inline': ('', '<p><b><i>{w}</i></b>, rest{dot}{end}</p>'),
+            'number': ('', '<p>{i}. {w} rest{dot}{end}</p>'),
+            'heading-before': ('<h3>{i}</h3>', '<p>{w} rest{dot}{end}</p>'),
+            'heading-inside': ('', '<h3>{i}</h3><p>{w} rest{dot}{end}</p>'),
+            'label': ('', '<p><a href="text.html#r{i}">{i}</a>. {w} rest{dot}{end}</p>'),
+        }
+        back = '<a href="text.html#r{i}">%s</a>'
+        endings = {
+            'own-para': ('', '<p>%s</p>' % (back % 'Back')),
+            'own-para-ru': ('', '\n<p>%s</p>' % (back % '\u0412\u0435\u0440\u043d\u0443\u0442\u044c\u0441\u044f')),
+            'inline': (' ' + back % 'Back', ''),
+            'arrow': (' ' + back % '\u21a9', ''),
+            'two': (' ' + back % '\u2191' + ' ' + back % 'Back', ''),
+        }
+        for (oname, (before, body)), (ename, (inline, after)), dot, cited in itertools.product(
+                openings.items(), endings.items(), ('.', ''), (1, 2)):
+            with self.subTest(opening=oname, ending=ename, dot=dot, cited=cited):
+                notes, refs = '', []
+                for i in (1, 2):
+                    w = 'Sentinel%s' % 'xy'[i - 1]
+                    notes += before.format(i=i) + '<div id="n%d">' % i + body.format(i=i, w=w, dot=dot, end=inline.format(i=i)) \
+                        + after.format(i=i) + '</div>'
+                    refs.append('<sup><a id="r%d" href="notes.html#n%d">%d</a></sup>' % (i, i, i))
+                    if cited == 2:
+                        refs.append(' again<sup><a id="r%db" href="notes.html#n%d">%d</a></sup>' % (i, i, i))
+                pairs, _, dst = self.fix([('text.html', '<p>Text%s.</p>' % ' and '.join(refs)), ('notes.html', notes)])
+                self.assertGreater(pairs, 0)
+                root = etree.fromstring(read_docs(dst)[0]['notes.html'].encode('utf-8'))
+                for i, w in ((1, 'Sentinelx'), (2, 'Sentinely')):
+                    note = next(x for x in root.iter() if x.get('id') == 'n%d' % i)
+                    text = ''.join(note.itertext())
+                    self.assertIn(w, text)
+                    self.assertNotIn('Sentinel' + 'yx'[i - 1], text)
+                    self.assertNotIn('Back', text)
+                    self.assertNotRegex(text, '[\u21a9\u2191\u0412]')
+                    first = footnotes.opening_link(note)
+                    self.assertIsNotNone(first, 'note %d does not open with a link' % i)
+                    self.assertTrue(first.get('href').startswith('text.html#r%d' % i))
+
+
+    def test_plain_number_label_does_not_count_as_note_text(self):
+        for note in ('<p id="n1">1. <a href="text.html#r1">Ibid., p. 23.</a></p>',
+                     '<p id="n1">[1] <a href="text.html#r1">See p. 4.</a></p>',
+                     '<p id="n1"><sup>1</sup> <a href="text.html#r1">Ibid., p. 23.</a></p>'):
+            _, docs = self.one_note(note)
+            self.assertRegex(docs['notes.html'], r'Ibid\.|See p\. 4\.', note)
+
+
+class CommandLine(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def run_main(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            status = footnotes.main(list(args))
+        return status, out.getvalue()
+
+    def book(self, rel, docs):
+        path = os.path.join(self.tmp.name, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        make_epub(path, docs)
+        return path
+
+    def test_fix_without_notes_exits_non_zero_and_writes_nothing(self):
+        src = self.book('plain.epub', [('text.html', '<p>No notes.</p>')])
+        dst = os.path.join(self.tmp.name, 'fixed.epub')
+        status, _ = self.run_main('fix', src, dst)
+        self.assertEqual(status, 3)
+        self.assertFalse(os.path.exists(dst))
+
+    def test_fix_refuses_to_overwrite(self):
+        src = self.book('book.epub', TWO_WAY)
+        dst = self.book('fixed.epub', [('text.html', '<p>Old.</p>')])
+        status, _ = self.run_main('fix', src, dst)
+        self.assertEqual(status, 2)
+
+    def test_fixall_keeps_books_with_the_same_name_apart(self):
+        a = self.book('a/Collected.epub', TWO_WAY)
+        b = self.book('b/Collected.epub', TWO_WAY)
+        out = os.path.join(self.tmp.name, 'out')
+        os.mkdir(out)
+        status, _ = self.run_main('fixall', out, a, b)
+        self.assertEqual(status, 0)
+        self.assertEqual(sorted(os.listdir(out)), ['Collected-2.epub', 'Collected.epub'])
+
+    def test_fixall_reports_failed_writes_in_its_exit_status(self):
+        a = self.book('a.epub', TWO_WAY)
+        status, _ = self.run_main('fixall', os.path.join(self.tmp.name, 'missing'), a)
+        self.assertEqual(status, 1)
+
+
+    def test_wrong_argument_counts_print_usage(self):
+        for args in (['fix', 'one.epub'], ['fix'], ['fixall'], ['fixall', 'out'], ['survey']):
+            status, out = self.run_main(*args)
+            self.assertEqual(status, 2, args)
+            self.assertIn('usage', out)
+
+
+if __name__ == '__main__':
+    loader = unittest.defaultTestLoader
+    suite = unittest.TestSuite([loader.loadTestsFromTestCase(Footnotes), loader.loadTestsFromTestCase(CommandLine)])
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    sys.exit(0 if result.wasSuccessful() else 1)

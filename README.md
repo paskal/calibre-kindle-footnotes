@@ -2,6 +2,8 @@
 
 A [calibre](https://calibre-ebook.com) plugin that adds footnote markup to EPUB and AZW3 books and reshapes the notes it recognises, so that a Kindle shows them as pop-ups.
 
+![A Kindle before and after the plugin: tapping a note number jumps to the notes page before, and opens the note in a pop-up after](https://github.com/user-attachments/assets/ffde1730-9a98-4b6e-80d7-174e5efdbd10)
+
 It does two things. It marks references and notes with the EPUB 3 footnote markup (`epub:type="noteref"` and `epub:type="footnote"`), which calibre's own conversion does not add. And it reshapes each note the way Amazon's [Kindle Publishing Guidelines](https://kindlegen.s3.amazonaws.com/AmazonKindlePublishingGuidelines.pdf) (section 11.3.12) show it: the note starts with its number, which links back to the reference.
 
 The second part matters for books copied to a Kindle over USB. Tested on a Kindle with calibre-made MOBI and AZW3 files, the device ignores the footnote markup and shows a note from its target up to the next link. A "Back" link at the end of a note, or a number heading before the next note, then leaks into the pop-up; a note that starts with its number link does not.

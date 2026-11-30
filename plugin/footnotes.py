@@ -14,8 +14,9 @@ Amazon's Send to Kindle conversion needs for pop-up notes. Recognised notes:
 
 A book with nothing left to mark is not touched at all.
 """
+import itertools
 import re
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 EPUB_NS = 'http://www.idpf.org/2007/ops'
 XHTML_NS = 'http://www.w3.org/1999/xhtml'
@@ -69,6 +70,8 @@ PLAIN_TYPE = [False]
 TEXT_CACHE = {}
 # every element some link in the book points at, set by find_pairs: where the next note begins
 TARGETED = set()
+# references that link to a whole file holding their note, set by find_pairs: {<a>: (fragment, note element)}
+WHOLE_FILE = {}
 
 
 def types_of(el, marked=False):
@@ -382,6 +385,80 @@ def ref_ids(a):
     return out
 
 
+def whole_file_targets(container, roots, bodies, ids, toc):
+    """{<a>: (name, fragment)} for references that link to a whole file holding one note, without an #id:
+    <a id="r16" href="note16.html">, where the body of note16.html is a single element, the note, which links back
+    to #r16 and has text besides its labels. Left to the usual rules: files the contents points into (chapters),
+    files some link reaches with an #id, files holding a heading or navigation, and files whose references have
+    different labels or link back from different blocks (several notes). The target is the note block's id, or a
+    new one that find_pairs adds to ids and fix_container sets. Fills WHOLE_FILE."""
+    WHOLE_FILE.clear()
+    by_id = set()
+    refs = {}
+    minted = {}
+    for n, root in roots.items():
+        for a in root.iter('{%s}a' % XHTML_NS):
+            href = a.get('href') or ''
+            path, _, frag = href.partition('#')
+            if '://' in href or href.startswith(('mailto:', 'data:')):
+                continue
+            tn = container.href_to_name(path, n) if path else n
+            if tn is None or tn not in roots:
+                continue
+            if frag:
+                by_id.add(tn)  # including links inside the file itself
+            elif tn != n and ref_ids(a):
+                refs.setdefault(tn, []).append((n, a))
+    out = {}
+    for tn, cites in refs.items():
+        body = bodies.get(tn)
+        labels = {norm(text_of(a)) for _, a in cites}
+        if body is None or tn in by_id or len(labels) > 1:
+            continue
+        # calibre builds a contents from links when a book has none ("16" for footnote16.html): an entry labelled
+        # with the references' own marker is such a copy, not a chapter
+        if any(name == tn and not (frag is None and t <= labels and all(MARKER.match(x) for x in t))
+               for (name, frag), t in toc.items()):
+            continue
+        kids = [k for k in body if isinstance(k.tag, str)]
+        if len(kids) != 1 or (body.text or '').strip() or any((k.tail or '').strip() for k in body) or \
+                any(local(x) in HEADINGS or local(x) == 'nav' for x in body.iter()):
+            continue
+        declared = [x for x in body.iter() if declared_note(x) and local(x) in NOTE_CONTAINERS]
+        if len(declared) > 1:
+            continue
+        block = note_block(declared[0] if declared else kids[0], body)
+        if block is None:
+            continue
+        links = [b for b in body.iter('{%s}a' % XHTML_NS) if b.get('href')]
+        backs_of = {}
+        for n, a in cites:
+            aids = {(n, i) for i in ref_ids(a)}
+            backs_of[a] = [b for b in links if resolve(container, tn, b.get('href')) in aids]
+        # several notes in one wrapper, all labelled "*" or numbered again in each chapter
+        if len({note_block(b, body) for bs in backs_of.values() for b in bs}) > 1:
+            continue
+        for n, a in cites:
+            backs = backs_of[a]
+            if not backs:
+                continue
+            # text besides the links back and a leading number: "16 Back" alone is not a note
+            rest = note_text(block)
+            for b in backs:
+                rest = rest.replace(norm(text_of(b)), '', 1)
+            if not WORD.search(re.sub(r'^[\W_]*(\d{1,4}|[*\u2020\u2021\u00a7]{1,3}|[a-z])(?!\w)', '', rest)):
+                continue
+            # one id for the note, however many references reach it
+            fid = block.get('id') or minted.get(block)
+            if not fid:
+                fid = minted[block] = next(c for c in ('note-%s%s' % (sorted(ref_ids(a))[0], '-%d' % k if k else '')
+                                                       for k in itertools.count()) if (tn, c) not in ids)
+                ids[(tn, fid)] = block
+            out[a] = (tn, fid)
+            WHOLE_FILE[a] = (fid, block)
+    return out
+
+
 def find_pairs(container):
     """List of (doc name, <a> ref, note doc name, note block element)."""
     from calibre.ebooks.oeb.base import OEB_DOCS
@@ -414,6 +491,10 @@ def find_pairs(container):
     PROSE_CACHE.clear()
     NOTE_TEXT_CACHE.clear()
     TARGETED.clear()
+    whole = whole_file_targets(container, roots, bodies, ids, toc)
+
+    def target_of(n, a):
+        return resolve(container, n, a.get('href')) or whole.get(a)
     link_texts = {}
     plain_texts = {}
     starts = {}
@@ -422,7 +503,7 @@ def find_pairs(container):
     generated_toc = {n for n, b in bodies.items() if b is not None and b.get('id') == 'calibre_generated_inline_toc'}
     for n, root in roots.items():
         for a in root.iter('{%s}a' % XHTML_NS):
-            tgt = resolve(container, n, a.get('href'))
+            tgt = target_of(n, a)
             # superscript references: what calibre copies into a contents it builds from links (a Word document
             # without headings, Markdown or HTML with few chapters). Contents and navigation entries are not
             # superscript. A whole-file entry is a copy only of a link from another file to that file's start:
@@ -459,7 +540,7 @@ def find_pairs(container):
     pairs = []
     for n, root in roots.items():
         for a in root.iter('{%s}a' % XHTML_NS):
-            tgt = resolve(container, n, a.get('href'))
+            tgt = target_of(n, a)
             if tgt is None:
                 continue
             target = ids.get(tgt)
@@ -882,7 +963,9 @@ def tidy_note(container, note, tn, cites, dry=False):
 
 
 def unmarked(pairs):
-    return [p for p in pairs if not ('noteref' in types_of(p[1], marked=True) and is_note(p[3], marked=True))]
+    """Pairs still to mark, and marked ones whose reference links to the whole note file."""
+    return [p for p in pairs if p[1] in WHOLE_FILE or
+            not ('noteref' in types_of(p[1], marked=True) and is_note(p[3], marked=True))]
 
 
 def fix_container(container, log=print):
@@ -911,6 +994,12 @@ def fix_container(container, log=print):
         types = (a.get(ETYPE) or '').split()
         if 'noteref' not in types:
             a.set(ETYPE, ' '.join(types + ['noteref']))
+        if a in WHOLE_FILE:
+            # a whole-file link opens the file, not the pop-up: point it at the note
+            fid, el = WHOLE_FILE[a]
+            if not el.get('id'):
+                el.set('id', fid)
+            a.set('href', a.get('href').partition('#')[0] + '#' + quote(el.get('id'), safe=''))
         changed.update((n, tn))
         if block in notes:
             continue

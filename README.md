@@ -34,10 +34,10 @@ Some links are left alone:
 
 ## Installation
 
-Download `kindle-popup-footnotes.zip` from the [latest release](https://github.com/paskal/calibre-kindle-footnotes/releases/latest). In calibre, open Preferences, then Plugins, and choose "Load plugin from file". From the command line:
+Download `kindle-popup-footnotes-<version>.zip` from the [latest release](https://github.com/paskal/calibre-kindle-footnotes/releases/latest). In calibre, open Preferences, then Plugins, and choose "Load plugin from file". From the command line:
 
 ```sh
-calibre-customize -a kindle-popup-footnotes.zip
+calibre-customize -a kindle-popup-footnotes-1.0.1.zip   # the version you downloaded
 ```
 
 Restart calibre afterwards. To remove the plugin:

@@ -10,7 +10,9 @@ Amazon's Send to Kindle conversion needs for pop-up notes. Recognised notes:
 - two-way links: the note links back to its reference (most converters);
 - <dl> notes lists, one <dt>/<dd> group per note;
 - Calibre's own FB2 conversion output: a one-way link whose title attribute
-  holds the note text, the note being a heading plus paragraphs.
+  holds the note text, the note being a heading plus paragraphs;
+- one-way links where the book types both the reference and the note
+  (epub:type or DPUB-ARIA roles), as in pandoc's EPUB 3 output.
 
 A book with nothing left to mark is not touched at all.
 """
@@ -39,6 +41,9 @@ PROSE_BLOCKS = NOTE_BLOCKS | HEADINGS | {'body', 'td', 'th', 'blockquote', 'figu
 # elements a book may type as a note that can become an <aside> as they are
 NOTE_CONTAINERS = {'aside', 'section', 'div', 'p', 'li'}
 NOTE_TYPES = {'footnote', 'endnote', 'rearnote'}
+NOTE_ROLES = {'doc-footnote', 'doc-endnote'}
+BRACKETED = re.compile(r'^[\[(]\d{1,4}[\])]$')
+ROLE_TYPES = {'doc-noteref': 'noteref', 'doc-footnote': 'footnote', 'doc-endnote': 'endnote'}
 
 
 def local(el):
@@ -81,6 +86,9 @@ def types_of(el, marked=False):
     out = set((el.get(ETYPE) or '').split())
     if not marked or PLAIN_TYPE[0]:
         out |= set((el.get('type') or '').split())
+    if not marked:
+        # DPUB-ARIA roles say the same; a Kindle reads only epub:type, so they never count as done
+        out |= {ROLE_TYPES[r] for r in (el.get('role') or '').split() if r in ROLE_TYPES}
     return out
 
 
@@ -362,9 +370,7 @@ def ref_ids(a):
     """The ids a back link may point at: the <a>'s own; those of wrappers that hold only the link
     (calibre's MOBI 6 input puts it on <sup><small id>); an empty anchor right before the link
     (<a id="filepos359"></a><a href=…>[3]</a>, the same input's plain references)."""
-    out = set()
-    if a.get('id'):
-        out.add(a.get('id'))
+    out = {i for i in (a.get('id'), a.get('name')) if i}
     chain = set()
     el = a
     while True:
@@ -379,9 +385,9 @@ def ref_ids(a):
     # an empty anchor right before the link or before one of its wrappers
     for el in [a, *[x for x in a.iterancestors() if x in chain]]:
         prev = el.getprevious()
-        if prev is not None and local(prev) == 'a' and prev.get('id') and not prev.get('href') and \
-                not text_of(prev) and not (prev.tail or '').strip():
-            out.add(prev.get('id'))
+        if prev is not None and local(prev) == 'a' and (prev.get('id') or prev.get('name')) and \
+                not prev.get('href') and not text_of(prev) and not (prev.tail or '').strip():
+            out.update(i for i in (prev.get('id'), prev.get('name')) if i)
     return out
 
 
@@ -470,6 +476,7 @@ def find_pairs(container):
         except Exception:
             continue
     ids = {}
+    names = []
     order = {}
     spine = {}
     try:
@@ -480,9 +487,15 @@ def find_pairs(container):
     for n, root in roots.items():
         for k, el in enumerate(root.iter()):
             order[el] = (spine.get(n, len(spine)), k)
-            i = el.get('id') if isinstance(el.tag, str) else None
-            if i:
-                ids.setdefault((n, i), el)
+            if not isinstance(el.tag, str):
+                continue
+            if el.get('id'):
+                ids.setdefault((n, el.get('id')), el)
+            # old HTML (Word, LibreOffice, Project Gutenberg) marks link targets with <a name>; an id wins
+            if local(el) == 'a' and el.get('name'):
+                names.append(((n, el.get('name')), el))
+    for k, el in names:
+        ids.setdefault(k, el)
     bodies = {n: next(iter(root.iter('{%s}body' % XHTML_NS)), None) for n, root in roots.items()}
     # a chapter is a destination in the table of contents; a note never is
     toc = toc_targets(container)
@@ -508,18 +521,25 @@ def find_pairs(container):
             # without headings, Markdown or HTML with few chapters). Contents and navigation entries are not
             # superscript. A whole-file entry is a copy only of a link from another file to that file's start:
             # a chapter's own footnotes and the back links of endnotes land inside it
+            # a bracketed marker in prose ("text[1] more") is a reference however it is styled; a bare number after
+            # a title ("Poem one 1") is a contents entry
+            ref_like = tgt is not None and tgt in ids and (
+                is_superscript(a) or 'noteref' in types_of(a) or
+                (tgt in toc and BRACKETED.match(re.sub(r'\s+', '', text_of(a))) and in_running_text(a) and
+                 marker_back_link(container, n, a, tgt, ids, bodies)))
             if tgt is not None and tgt in ids and not is_superscript(a) and n not in generated_toc and \
                     not any(local(x) == 'nav' for x in a.iterancestors()):
                 # plain links: a contents page's own entries ("1 Poem one", "Poem one 1")
-                plain_texts.setdefault(tgt, set()).add(norm(text_of(a)))
+                if not ref_like:
+                    plain_texts.setdefault(tgt, set()).add(norm(text_of(a)))
                 if tgt not in starts:
                     starts[tgt] = at_document_start(ids[tgt], bodies.get(tgt[0]))
                 if starts[tgt]:
                     plain_texts.setdefault((tgt[0], None), set()).add(norm(text_of(a)))
-            if tgt is not None and tgt in ids and is_superscript(a) and \
-                    not any(local(x) == 'nav' for x in a.iterancestors()):
+            if ref_like and not any(local(x) == 'nav' for x in a.iterancestors()):
                 link_texts.setdefault(tgt, set()).add(norm(text_of(a)))
-                if tgt[0] != n:
+                # a whole-file entry copies only a superscript link; "Poem one 1" on a contents page is plain
+                if tgt[0] != n and is_superscript(a):
                     if tgt not in starts:
                         starts[tgt] = at_document_start(ids[tgt], bodies.get(tgt[0]))
                     if starts[tgt]:
@@ -595,12 +615,21 @@ def find_pairs(container):
                         local(b) == 'a' and resolve(container, tgt[0], b.get('href')) in aids
                         for b in target.iter())):
                     continue
-                block = titled_note(a, target, body)
-                if block is None:
+                one_way = titled_note(a, target, body)
+                titled = one_way is not None
+                # a reference and a note the book both types (epub:type or a DPUB-ARIA role)
+                if one_way is None and block is not None and local(block) not in HEADINGS and \
+                        'noteref' in types_of(a) and declared_note(block) and \
+                        MARKER.match(re.sub(r'\s+', '', text_of(a))):
+                    one_way = block
+                if one_way is None:
                     continue
-            # calibre's AZW3 contents lists every FB2 note heading by id; a one-way note is a superscript
+                block = one_way
+            else:
+                titled = False
+            # calibre's AZW3 contents lists every FB2 note heading by id; a one-way FB2 note is a superscript
             # (titled_note), so its contents entry does not make it a chapter
-            toc_exempt = not two_way
+            toc_exempt = titled
             if target_in_toc and not toc_exempt:
                 continue
             if not declared and contents_destination(block, toc, tgt[0],
@@ -707,10 +736,10 @@ def dl_to_asides(dl):
             # the new aside is the note now; a typed element inside it would become a second one
             if not isinstance(el.tag, str):
                 continue
-            for attr in (ETYPE, 'type'):
+            for attr in (ETYPE, 'type', 'role'):
                 vals = (el.get(attr) or '').split()
-                if NOTE_TYPES & set(vals):
-                    left = [t for t in vals if t not in NOTE_TYPES]
+                if (NOTE_TYPES | NOTE_ROLES) & set(vals):
+                    left = [t for t in vals if t not in NOTE_TYPES | NOTE_ROLES]
                     if left:
                         el.set(attr, ' '.join(left))
                     else:
@@ -851,8 +880,14 @@ def final_note(container, n, a, index):
     if tgt is None:
         return None
     if tgt[0] not in index:
-        index[tgt[0]] = {el.get('id'): el for el in container.parsed(tgt[0]).iter()
-                         if isinstance(el.tag, str) and el.get('id')}
+        els = [el for el in container.parsed(tgt[0]).iter() if isinstance(el.tag, str)]
+        index[tgt[0]] = {}
+        for el in els:  # an id wins over an <a name> of the same value
+            if el.get('id'):
+                index[tgt[0]].setdefault(el.get('id'), el)
+        for el in els:
+            if local(el) == 'a' and el.get('name'):
+                index[tgt[0]].setdefault(el.get('name'), el)
     el = index[tgt[0]].get(tgt[1])
     return None if el is None else next((x for x in [el, *el.iterancestors()] if is_note(x)), None)
 
@@ -898,7 +933,7 @@ def tidy_note(container, note, tn, cites, dry=False):
             break  # the link holds all of the note's words
         if dry:
             return True
-        kept[:0] = [x.get('id') for x in gone.iter() if isinstance(x.tag, str) and x.get('id')]
+        kept[:0] = [i for x in gone.iter() for i in targets_of(x)]
         remove_keeping_tail(gone)
         changed = True
     # 2. headings holding the note's number, right before the note or opening it
@@ -916,7 +951,7 @@ def tidy_note(container, note, tn, cites, dry=False):
             break
         if dry:
             return True
-        kept[:0] = [x.get('id') for x in h.iter() if isinstance(x.tag, str) and x.get('id')]
+        kept[:0] = [i for x in h.iter() for i in targets_of(x)]
         remove_keeping_tail(h)
         changed = True
     # 3. the note starts with its number as a link back
@@ -942,9 +977,18 @@ def tidy_note(container, note, tn, cites, dry=False):
         else:
             text = block.text or ''
         plain = re.match(r'\s*([\[(]?%s[\])]?\.?)(?=\s|$)' % re.escape(number), text)
+        # or as an inline element: <sup>1</sup> The note
+        kid = block[i] if not text.strip() and len(block) > i else None
+        label = kid is not None and isinstance(kid.tag, str) and \
+            local(kid) in {'sup', 'span', 'b', 'strong', 'i', 'em', 'small'} and \
+            not any(local(x) == 'a' for x in kid.iter()) and re.sub(r'[\[\]()\s.]', '', text_of(kid)) == number
         if plain:  # the note already starts with its number as text: link that number instead of adding another
             link.text = plain.group(1)
             link.tail = text[plain.end():]
+        elif label:
+            block.remove(kid)
+            link.tail, kid.tail = kid.tail, None
+            link.append(kid)
         else:
             link.text = number
             link.tail = '. ' + text.lstrip()
@@ -960,6 +1004,26 @@ def tidy_note(container, note, tn, cites, dry=False):
         anchor.set('id', i)
         link.addprevious(anchor)
     return changed
+
+
+def marker_back_link(container, n, a, tgt, ids, bodies):
+    """The target's block links back to the reference with a marker ("[1]"): a note, not a poem or a section whose
+    "Contents" link returns to a contents page."""
+    block = note_block(ids[tgt], bodies.get(tgt[0]))
+    if block is None:
+        return False
+    aids = {(n, i) for i in ref_ids(a)}
+    if not aids:
+        return False
+    return any(local(b) == 'a' and MARKER.match(re.sub(r'\s+', '', text_of(b))) and
+               resolve(container, tgt[0], b.get('href')) in aids for b in note_elements(block))
+
+
+def targets_of(el):
+    """The fragment names an element answers to: its id, and an <a name> of old HTML."""
+    if not isinstance(el.tag, str):
+        return []
+    return list(dict.fromkeys(i for i in (el.get('id'), el.get('name') if local(el) == 'a' else None) if i))
 
 
 def unmarked(pairs):

@@ -12,7 +12,7 @@ class KindlePopupFootnotes(FileTypePlugin):
                    'untouched.')
     supported_platforms = ['windows', 'osx', 'linux']
     author = 'Dmitry Verkhoturov'
-    version = (1, 0, 1)
+    version = (1, 1, 0)
     minimum_calibre_version = (7, 0, 0)
     file_types = {'epub', 'azw3'}
     on_import = True

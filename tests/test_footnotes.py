@@ -426,6 +426,119 @@ class Footnotes(unittest.TestCase):
         self.assertEqual((pairs, notes), (2, 1))
         self.assertEqual(read_docs(dst)[0]['text.html'].count('href="n.html#note-r1"'), 2)
 
+    def test_name_anchors_of_old_html_are_link_targets(self):
+        # Word "Save as Web Page", LibreOffice and old Project Gutenberg HTML mark targets with <a name>
+        pairs, notes, dst = self.fix([
+            ('text.html', '<p>Text<a href="#_ftn1" name="_ftnref1"><span>[1]</span></a> and more'
+                          '<a name="FNanchor_2"></a><a href="#Footnote_2"><span>[2]</span></a>.</p>'
+                          '<div id="ftn1"><p><a href="#_ftnref1" name="_ftn1">[1]</a> First note.</p></div>'
+                          '<p><a name="Footnote_2"></a><a href="#FNanchor_2">[2]</a> Second note.</p>'),
+        ])
+        self.assertEqual((pairs, notes), (2, 2))
+
+    def test_bracketed_contents_numbers_after_titles_protect_the_poems(self):
+        for poem, label in itertools.product(
+                ('<div class="poem" id="t%d"><h2>%d</h2><p>Verse.</p><p><a href="contents.html#c%d">Contents</a></p></div>',
+                 '<div class="poem" id="t%d"><p class="title">Poem %d</p><p>Verse.</p><p><a href="contents.html#c%d">Contents</a></p></div>',
+                 '<div class="poem" id="t%d"><p class="title">Poem %d</p><p>Verse. <sup><a href="contents.html#c%d">\u2191</a></sup></p></div>'),
+                ('[%d]', '(%d)')):
+            pairs, _, _ = self.fix([
+                ('contents.html', ''.join('<p>Poem %d <a id="c%d" href="ch%d.html#t%d">%s</a></p>' % (i, i, i, i, label % i)
+                                          for i in (1, 2))),
+                ('ch1.html', poem % (1, 1, 1)), ('ch2.html', poem % (2, 2, 2)),
+            ], [('Contents', 'contents.html'), (label % 1, 'ch1.html#t1'), (label % 2, 'ch2.html#t2')])
+            self.assertEqual(pairs, 0, poem + label)
+
+    def test_typed_reference_to_an_untyped_block_is_left_alone(self):
+        for target in ('<section id="ch2"><h2>Two</h2><p>Text.</p></section>', '<p id="ch2">Contents entry.</p>',
+                       '<p><a name="ch2"/></p><p>The note.</p>'):
+            pairs, _, _ = self.fix([
+                ('text.html', '<p>See<a epub:type="noteref" %s href="ch2.html#ch2">2</a> for more.</p>' % EP),
+                ('ch2.html', target),
+            ])
+            self.assertEqual(pairs, 0, target)
+
+    def test_definition_list_note_with_a_footnote_role_is_converted_once(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>Text<a id="r" href="#n"><sup>1</sup></a>.</p>'
+                          '<dl><dt><a href="#r">1</a></dt><dd id="n" role="doc-footnote">The note.</dd></dl>'),
+        ])
+        self.assertEqual(pairs, 1)
+
+    def test_id_wins_over_an_earlier_name_of_the_same_value(self):
+        pairs, _, _ = self.fix([
+            ('text.html', '<p>Text<a id="r1" href="#n">[1]</a> here.</p><p><a name="n"></a>Other.</p>'
+                          '<p id="n"><a href="#r1">[1]</a> The note.</p>'),
+        ])
+        self.assertEqual(pairs, 1)
+
+    def test_typed_one_way_note_opening_with_its_number_keeps_one_number(self):
+        for label in ('<sup>1</sup>', '<span>1</span>', '<b>1.</b>'):
+            pairs, _, dst = self.fix([
+                ('text.html', '<p>Text<a href="#fn1" id="fnref1" epub:type="noteref" %s><sup>1</sup></a>.</p>'
+                              '<aside epub:type="footnote" id="fn1" %s><p>%s The note.</p></aside>' % (EP, EP, label)),
+            ])
+            self.assertEqual(pairs, 1, label)
+            out = read_docs(dst)[0]['text.html']
+            self.assertEqual(len(re.findall(r'>1\.?<', out)), 2, out)  # the reference and the note's one number
+
+    def test_typed_reference_without_a_marker_is_left_alone(self):
+        for ref in ('<img src="one.png" alt="1"/>', 'see note'):
+            pairs, _, _ = self.fix([
+                ('text.html', '<p>Text<a href="#fn1" id="r" role="doc-noteref">%s</a>.</p>'
+                              '<aside role="doc-footnote" id="fn1"><p>The note.</p></aside>' % ref),
+            ])
+            self.assertEqual(pairs, 0, ref)
+
+    def test_removed_back_link_keeps_its_name_target(self):
+        pairs, _, dst = self.fix([
+            ('text.html', '<p>Claim<a href="#ft1" name="r"><sup>1</sup></a>.</p><p>Note text. <a name="ft1" href="#r">Back</a></p>'),
+        ])
+        self.assertEqual(pairs, 1)
+        out = read_docs(dst)[0]['text.html']
+        self.assertIn('href="#ft1"', out)
+        self.assertRegex(out, r'<a id="ft1"/?>')
+
+    def test_one_way_link_to_a_note_opening_with_its_marker_is_left_alone(self):
+        # without a link back or a type nothing tells a note from a numbered paragraph, a page or an exercise
+        for target in ('<p id="n1">1. The note.</p>', '<p id="n1">[1] The note.</p>',
+                       '<p><span class="pagenum"><a id="n1">[1]</a></span> The second chapter opens.</p>'):
+            pairs, _, _ = self.fix([
+                ('text.html', '<p>Text with a note<a href="notes.html#n1"><sup>1</sup></a> here.</p>'),
+                ('notes.html', target),
+            ])
+            self.assertEqual(pairs, 0, target)
+
+    def test_one_way_link_to_a_block_without_its_marker_is_not_a_note(self):
+        for target in ('<p id="n1">The note.</p>', '<p id="n1">2. The note.</p>', '<p id="n1">1</p>',
+                       '<div id="n1"><h2>1</h2><p>A poem.</p></div>', '<div id="n1"><p><a href="x.html">1</a> Text.</p></div>'):
+            pairs, _, _ = self.fix([
+                ('text.html', '<p>Text with a note<a href="notes.html#n1"><sup>1</sup></a> here.</p>'),
+                ('notes.html', target),
+            ])
+            self.assertEqual(pairs, 0, target)
+
+    def test_typed_one_way_reference_is_a_note(self):
+        # pandoc's EPUB 3 output: typed references and asides, no links back
+        for ref in ('epub:type="noteref" %s' % EP, 'role="doc-noteref"'):
+            pairs, _, dst = self.fix([
+                ('text.html', '<p>Text<a href="#fn1" id="fnref1" %s>1</a> here.</p>'
+                              '<section><aside role="doc-footnote" id="fn1"><p>The note.</p></aside></section>' % ref),
+            ])
+            self.assertEqual(pairs, 1, ref)
+            out = read_docs(dst)[0]['text.html']
+            self.assertRegex(out, r'<aside[^>]*epub:type="footnote"[^>]*><p><a href="text.html#fnref1">1</a>')
+
+    def test_contents_built_from_plain_marker_links_does_not_hide_the_notes(self):
+        # calibre builds a contents from the links of a short HTML document: "[1]" entries point at the notes
+        pairs, notes, _ = self.fix([
+            ('text.html', '<p>Text<a id="FNanchor_1" href="#Footnote_1">[1]</a> and more<a id="FNanchor_2" '
+                          'href="#Footnote_2">[2]</a>.</p><div class="footnotes"><h3>FOOTNOTES:</h3>'
+                          '<div><p><a id="Footnote_1" href="#FNanchor_1"><span>[1]</span></a> First note.</p></div>'
+                          '<div><p><a id="Footnote_2" href="#FNanchor_2"><span>[2]</span></a> Second note.</p></div></div>'),
+        ], [('[1]', 'text.html#Footnote_1'), ('[2]', 'text.html#Footnote_2')])
+        self.assertEqual((pairs, notes), (2, 2))
+
     def test_superscript_reference_in_a_heading_is_a_note(self):
         pairs, _, _ = self.fix([
             ('text.html', '<h2>Title<sup><a id="r1" href="notes.html#n1">[1]</a></sup></h2><p>Text.</p>'),

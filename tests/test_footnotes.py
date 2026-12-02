@@ -180,6 +180,40 @@ class Footnotes(unittest.TestCase):
         self.assertNotRegex(docs['text.html'], r'<a(?=[^>]*id="other")(?=[^>]*epub:type="noteref")')
         self.assertNotIn('Back', docs['notes.html'])
 
+    def test_epub3_reference_targets_the_note_instead_of_its_empty_anchor(self):
+        from lxml import etree
+        for layout, body in [
+                ('definition', '<dl><dt><a id="n1"></a></dt><dd><a href="text.html#r1">1</a> One green leaf.</dd></dl>'),
+                ('previous beta', '<aside epub:type="footnote" %s><div><a id="n1"></a></div>'
+                                  '<div><a href="text.html#r1">1</a> One green leaf.</div></aside>' % EP),
+                ('existing id', '<aside id="leaf" epub:type="footnote" %s><a id="n1"></a>'
+                                '<a href="text.html#r1">1</a> One green leaf.</aside>' % EP)]:
+            with self.subTest(layout=layout):
+                src, dst = self.path('in.epub'), self.path('out.epub')
+                ref_type = '' if layout == 'definition' else 'epub:type="noteref" ' + EP
+                docs = [
+                    ('text.html', '<p>The leaf <sup><a id="r1" %s href="notes.html#n1">[1]</a>'
+                                  '</sup>. Again <sup><a id="r2" %s href="notes.html#n1">[1]</a>'
+                                  '</sup>.</p>' % (ref_type, ref_type)),
+                    ('notes.html', body),
+                ]
+                if layout == 'definition':
+                    make_epub(src, docs)
+                else:
+                    docs.append(('nav.html', '<nav epub:type="toc" %s><ol><li><a href="text.html">Text</a>'
+                                             '</li></ol></nav>' % EP))
+                    make_epub(src, docs, nav='nav.html')
+                self.assertEqual(footnotes.fix_file(src, dst, epub_version='3'), (2, 1))
+                docs, _ = read_docs(dst)
+                chapter, notes = (etree.fromstring(docs[name].encode()) for name in ('text.html', 'notes.html'))
+                aside = notes.find('.//{*}aside')
+                expected_id = 'leaf' if layout == 'existing id' else 'n1'
+                self.assertEqual(aside.get('id'), expected_id)
+                self.assertEqual([a.get('href') for a in chapter.iterfind('.//{*}a')], ['notes.html#' + expected_id] * 2)
+                self.assertEqual(len(notes.xpath('//*[@id="n1"]')), 1)
+                self.assertIn('One green leaf.', ''.join(aside.itertext()))
+                self.assertEqual(footnotes.fix_file(dst, self.path('again.epub'), epub_version='3'), (0, 0))
+
     def test_epub2_definition_keeps_existing_number_in_description(self):
         for term in ('<dt id="n1"></dt>', '<dt><a id="n1"></a></dt>'):
             with self.subTest(term=term):
@@ -606,7 +640,7 @@ class Footnotes(unittest.TestCase):
         self.assertEqual(pairs, 1)
         out = read_docs(dst)[0]['text.html']
         self.assertIn('href="#ft1"', out)
-        self.assertRegex(out, r'<a id="ft1"/?>')
+        self.assertRegex(out, r'<aside\b[^>]*\bid="ft1"')
 
     def test_one_way_link_to_a_note_opening_with_its_marker_is_left_alone(self):
         # without a link back or a type nothing tells a note from a numbered paragraph, a page or an exercise

@@ -916,7 +916,38 @@ def by_note(container, pairs, marked):
     return list(out.values())
 
 
-def tidy_note(container, note, tn, cites, dry=False):
+def direct_note_links(note, cites, dry):
+    """Apple Books opens the typed note when a citation points to it directly.
+    An empty anchor at the start has the same reading position as the note."""
+    links = {}
+    for _, ref in cites:
+        frag = unquote(ref.get('href').partition('#')[2])
+        if frag and frag != note.get('id'):
+            links.setdefault(frag, []).append(ref)
+    if not links:
+        return False
+
+    changed = False
+    for anchor in note.iter('{%s}a' % XHTML_NS):
+        frag = anchor.get('id')
+        if frag not in links or not empty_anchor(anchor) or not at_document_start(anchor, note):
+            continue
+        if dry:
+            return True
+        if note.get('id'):
+            # Keep both existing ids for other links, changing only the recognised citations.
+            for ref in links[frag]:
+                path = ref.get('href').partition('#')[0]
+                ref.set('href', path + '#' + quote(note.get('id'), safe=''))
+        else:
+            note.set('id', anchor.attrib.pop('id'))
+            if anchor.get('name') == frag:
+                del anchor.attrib['name']
+        changed = True
+    return changed
+
+
+def tidy_note(container, note, tn, cites, *, mark, dry=False):
     """Shape a note the way a Kindle reads it. cites lists (document, reference) for every reference to the note.
     A Kindle ignores footnote markup in sideloaded books and shows a note from its target up to the next link, so
     a "Back" link and a number heading before the next note leak into the pop-up. Drop short back links at the end
@@ -1026,6 +1057,8 @@ def tidy_note(container, note, tn, cites, dry=False):
         anchor = etree.Element('{%s}a' % XHTML_NS)
         anchor.set('id', i)
         link.addprevious(anchor)
+    if mark and container.book_type == 'epub' and direct_note_links(note, cites, dry):
+        return True
     return changed
 
 
@@ -1078,7 +1111,7 @@ def fix_container(container, log=print, epub_version=None):
     mark = add_note_markup(container, epub_version)
     todo = unmarked(pairs) if mark else []
     if mark and container.opf_version_parsed.major < 3:
-        if not todo and not any(tidy_note(container, note, tn, cites, dry=True)
+        if not todo and not any(tidy_note(container, note, tn, cites, mark=mark, dry=True)
                                 for note, tn, cites in by_note(container, pairs, marked=True)):
             return 0, 0
         upgrade_book(container, lambda m: None, remove_ncx=False)
@@ -1117,7 +1150,7 @@ def fix_container(container, log=print, epub_version=None):
         dl_to_asides(dl)
     processed_refs = {a for n, a, tn, block in todo}
     for note, tn, cites in by_note(container, pairs, marked=mark):
-        if tidy_note(container, note, tn, cites):
+        if tidy_note(container, note, tn, cites, mark=mark):
             changed.update([tn] + [m for m, r in cites])
             processed_refs.update(a for n, a in cites)
     for n in changed:
@@ -1153,7 +1186,7 @@ def survey(container, epub_version=None):
     mark = add_note_markup(container, epub_version)
     pending = {p[1] for p in unmarked(pairs)} if mark else set()
     for note, tn, cites in by_note(container, pairs, marked=mark):
-        if tidy_note(container, note, tn, cites, dry=True):
+        if tidy_note(container, note, tn, cites, mark=mark, dry=True):
             pending.update(a for n, a in cites)
     todo = [p for p in pairs if p[1] in pending]
     sample = [(text_of(a)[:10], text_of(b)[:70]) for n, a, tn, b in todo[:: max(1, len(todo) // 6)]]

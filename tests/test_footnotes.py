@@ -7,6 +7,7 @@ Run with calibre's Python: calibre-debug -e tests/test_footnotes.py
 import contextlib
 import io
 import itertools
+import json
 import collections
 import os
 import re
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'plugin'))
 
@@ -97,7 +99,7 @@ class Footnotes(unittest.TestCase):
     def fix(self, docs, toc=None):
         src, dst = self.path('in.epub'), self.path('out.epub')
         make_epub(src, docs, toc)
-        pairs, notes = footnotes.fix_file(src, dst, log=lambda m: None)
+        pairs, notes = footnotes.fix_file(src, dst, log=lambda m: None, epub_version='3')
         if pairs:
             self.check_invariants(docs, dst)
         return pairs, notes, dst
@@ -107,7 +109,7 @@ class Footnotes(unittest.TestCase):
         no repeated id in a document, and no words lost except back-link labels and number headings."""
         from lxml import etree
         again = self.path('again-inv.epub')
-        self.assertEqual(footnotes.fix_file(dst, again, log=lambda m: None), (0, 0), 'a second run changed the book')
+        self.assertEqual(footnotes.fix_file(dst, again, log=lambda m: None, epub_version='3'), (0, 0), 'a second run changed the book')
         if os.path.exists(again):
             os.remove(again)
         out = read_docs(dst)[0]
@@ -141,6 +143,113 @@ class Footnotes(unittest.TestCase):
         self.assertEqual(count(FOOTNOTE, docs), 2)
         self.assertRegex(opf, r'<package[^>]*version="3.0"')
 
+    def test_reshaped_fb2_notes_still_get_epub3_markup(self):
+        for contents, extra in [
+                ([('Text', 'text.html'), ('Notes', 'notes.html')], ''),
+                ([('Text', 'text.html')], '<h5>Subtitle</h5><p>More.</p>'),
+                ([('Text', 'text.html'), ('1', 'notes.html#n1')], '<h5>Subtitle</h5><p>More.</p>')]:
+            with self.subTest(contents=contents, extra=extra):
+                src, middle, dst = (self.path(n) for n in ('in.epub', 'v2.epub', 'v3.epub'))
+                make_epub(src, [
+                    ('text.html', '<p>Word<a href="notes.html#n1" title="First note."><sup>[1]</sup></a>.</p>'),
+                    ('notes.html', '<h1 id="n1">1</h1><p>First note.</p>' + extra),
+                ], contents)
+                self.assertEqual(footnotes.fix_file(src, middle, epub_version='2'), (1, 1))
+                self.assertEqual(footnotes.fix_file(middle, dst, epub_version='3'), (1, 1))
+                docs, _ = read_docs(dst)
+                self.assertEqual(count(NOTEREF, docs), 1)
+                self.assertEqual(count(FOOTNOTE, docs), 1)
+                self.assertIn('First note.', docs['notes.html'])
+                if extra:
+                    self.assertIn('Subtitle', docs['notes.html'])
+
+    def test_second_citation_after_epub2_reshape(self):
+        src, middle, dst = (self.path(n) for n in ('in.epub', 'v2.epub', 'v3.epub'))
+        make_epub(src, [
+            ('text.html', '<p>A<sup><a id="r1" href="notes.html#n1">1</a></sup> and again'
+                          '<sup><a id="r2" href="notes.html#n1">1</a></sup>. Other link'
+                          '<sup><a id="other" href="notes.html#n1">9</a></sup>.</p>'),
+            ('notes.html', '<div id="n1"><p>The note. <a href="text.html#r1">Back</a> '
+                           '<a href="text.html#r2">Back</a></p></div>'),
+        ])
+        self.assertEqual(footnotes.fix_file(src, middle, epub_version='2'), (2, 1))
+        self.assertEqual(footnotes.fix_file(middle, dst, epub_version='3'), (2, 1))
+        docs, _ = read_docs(dst)
+        self.assertEqual(count(NOTEREF, docs), 2)
+        self.assertRegex(docs['text.html'], r'<a(?=[^>]*id="r2")(?=[^>]*epub:type="noteref")')
+        self.assertNotRegex(docs['text.html'], r'<a(?=[^>]*id="other")(?=[^>]*epub:type="noteref")')
+        self.assertNotIn('Back', docs['notes.html'])
+
+    def test_epub2_definition_keeps_existing_number_in_description(self):
+        for term in ('<dt id="n1"></dt>', '<dt><a id="n1"></a></dt>'):
+            with self.subTest(term=term):
+                src = self.path('in.epub')
+                make_epub(src, [
+                    ('text.html', '<p>A<sup><a id="r1" href="notes.html#n1">1</a></sup>.</p>'),
+                    ('notes.html', '<dl>' + term + '<dd><a href="text.html#r1">1</a> First note.</dd></dl>'),
+                ])
+                self.assertEqual(footnotes.fix_file(src, self.path('out.epub'), epub_version='2'), (0, 0))
+
+    def test_epub_output_preference(self):
+        for version in ('2', '3'):
+            for settings in ({}, {'epub_version': '2'}, {'epub_version': '3'}):
+                with self.subTest(version=version, settings=settings):
+                    src, dst = self.path('in.epub'), self.path('out.epub')
+                    docs = [TWO_WAY[0], ('notes.html', '<h2>1</h2>' + TWO_WAY[1][1])]
+                    nav = None
+                    if version == '3':
+                        nav = 'nav.html'
+                        docs.append((nav, '<nav %s epub:type="toc"><ol><li><a href="text.html">Start</a></li></ol></nav>' % EP))
+                    make_epub(src, docs, nav=nav)
+                    with patch('calibre.ebooks.conversion.config.load_defaults', return_value=settings):
+                        self.assertEqual(footnotes.fix_file(src, dst), (2, 2))
+                        self.assertEqual(footnotes.fix_file(dst, self.path('again.epub')), (0, 0))
+                    out, opf = read_docs(dst)
+                    mark = version == '3' or settings.get('epub_version') == '3'
+                    self.assertRegex(opf, r'<package[^>]*version="%s[.]0"' % ('3' if mark else '2'))
+                    self.assertEqual(count(NOTEREF, out), 2 if mark else 0)
+                    self.assertEqual(count(FOOTNOTE, out), 2 if mark else 0)
+                    self.assertNotIn('Back', out['notes.html'])
+                    self.assertNotIn('<h2', out['notes.html'])
+                    self.assertIn('<a href="text.html#r1">1</a>. First note.', out['notes.html'])
+                    if not mark:
+                        self.assertEqual(count(r'<aside|epub:type=', out), 0)
+                    os.remove(dst)
+
+    def test_epub2_definition_list_keeps_its_terms_and_descriptions(self):
+        src, dst = self.path('in.epub'), self.path('out.epub')
+        make_epub(src, [TWO_WAY[0], ('notes.html',
+            '<dl><dt id="n1">1</dt><dd>First note. <a href="text.html#r1">Back</a></dd>'
+            '<dt id="n2"><a href="text.html#r2">2</a></dt><dd>Second note.</dd></dl>')])
+        self.assertEqual(footnotes.fix_file(src, dst, epub_version='2'), (1, 1))
+        out = read_docs(dst)[0]['notes.html']
+        self.assertIn('<dt id="n1"><a href="text.html#r1">1</a></dt>', out)
+        self.assertRegex(out, r'<dd>First note\.\s*</dd>')
+        self.assertIn('<dd>Second note.</dd>', out)
+        self.assertNotIn('<aside', out)
+        self.assertEqual(footnotes.fix_file(dst, self.path('again.epub'), epub_version='2'), (0, 0))
+
+    def test_epub2_whole_file_link_is_kept_when_reshaping(self):
+        src, dst = self.path('in.epub'), self.path('out.epub')
+        make_epub(src, [('text.html', '<p>Body<a id="r1" href="n.html"><sup>1</sup></a>.</p>'),
+                        ('n.html', '<p>First note. <a href="text.html#r1">Back</a></p>')])
+        self.assertEqual(footnotes.fix_file(src, dst, epub_version='2'), (1, 1))
+        out, _ = read_docs(dst)
+        self.assertIn('href="n.html"', out['text.html'])
+        self.assertIn('<a href="text.html#r1">1</a>. First note.', out['n.html'])
+        self.assertNotIn('Back', out['n.html'])
+        self.assertEqual(footnotes.fix_file(dst, self.path('again.epub'), epub_version='2'), (0, 0))
+
+    def test_epub2_fb2_heading_target_keeps_its_paragraphs_and_id(self):
+        src, dst = self.path('in.epub'), self.path('out.epub')
+        make_epub(src, [('text.html', '<p>Word<a id="r1" href="n.html#n1" title="First note."><sup>1</sup></a>.</p>'),
+                        ('n.html', '<h1 id="n1">1</h1><p>First note.</p><p>Next paragraph.</p>')])
+        self.assertEqual(footnotes.fix_file(src, dst, epub_version='2'), (1, 1))
+        out = read_docs(dst)[0]['n.html']
+        self.assertIn('<div id="n1"><p><a href="text.html#r1">1</a>. First note.</p><p>Next paragraph.</p></div>', out)
+        self.assertNotIn('<h1', out)
+        self.assertEqual(footnotes.fix_file(dst, self.path('again.epub'), epub_version='2'), (0, 0))
+
     def test_back_link_is_not_marked_as_a_reference(self):
         # both sides have an id and a short marker, so each link qualifies as the other's reference;
         # only the one read first is the reference
@@ -157,7 +266,7 @@ class Footnotes(unittest.TestCase):
     def test_fixed_book_is_not_changed_again(self):
         _, _, dst = self.fix(TWO_WAY)
         again = self.path('again.epub')
-        self.assertEqual(footnotes.fix_file(dst, again, log=lambda m: None), (0, 0))
+        self.assertEqual(footnotes.fix_file(dst, again, log=lambda m: None, epub_version='3'), (0, 0))
         self.assertFalse(os.path.exists(again))
 
     def test_book_without_notes_is_not_written(self):
@@ -945,7 +1054,7 @@ class Footnotes(unittest.TestCase):
                            '<p epub:type="endnote">One. <a href="text.html#p1">back</a></p></dd></dl>' % ep),
         ])
         again = self.path('again.epub')
-        self.assertEqual(footnotes.fix_file(dst, again, log=lambda m: None), (0, 0))
+        self.assertEqual(footnotes.fix_file(dst, again, log=lambda m: None, epub_version='3'), (0, 0))
         docs, _ = read_docs(dst)
         self.assertEqual(count(r'<aside', docs), 1)
 
@@ -1041,7 +1150,7 @@ class Footnotes(unittest.TestCase):
         with zipfile.ZipFile(src, 'w') as z:
             for n, data in files.items():
                 z.writestr(n, data, compress_type=zipfile.ZIP_STORED if n == 'mimetype' else zipfile.ZIP_DEFLATED)
-        self.assertEqual(footnotes.fix_file(src, dst, log=lambda m: None), (0, 0))
+        self.assertEqual(footnotes.fix_file(src, dst, log=lambda m: None, epub_version='3'), (0, 0))
 
 
     def test_chapter_with_its_own_footnote_listed_whole_stays_a_chapter(self):
@@ -1091,7 +1200,7 @@ class Footnotes(unittest.TestCase):
         with zipfile.ZipFile(src, 'w') as z:
             for n, data in files.items():
                 z.writestr(n, data, compress_type=zipfile.ZIP_STORED if n == 'mimetype' else zipfile.ZIP_DEFLATED)
-        self.assertEqual(footnotes.fix_file(src, dst, log=lambda m: None), (0, 0))
+        self.assertEqual(footnotes.fix_file(src, dst, log=lambda m: None, epub_version='3'), (0, 0))
 
 
     def test_large_notes_file_is_fast(self):
@@ -1139,7 +1248,7 @@ class Footnotes(unittest.TestCase):
                                       '<a href="book.html#ch">Chapter</a></li></ol></nav>'
                                       '<h1 id="ch">Chapter</h1><p>Body<a id="r1" href="#n1"><sup>1</sup></a> more.</p>'
                                       '<p id="n1"><a href="#r1">1</a> The note.</p>')], nav='book.html')
-        self.assertEqual(footnotes.fix_file(src, dst, log=lambda m: None)[0], 1)
+        self.assertEqual(footnotes.fix_file(src, dst, log=lambda m: None, epub_version='3')[0], 1)
 
 
     def test_heading_note_stops_at_the_next_fb2_body(self):
@@ -1524,7 +1633,7 @@ class Footnotes(unittest.TestCase):
                     ('notes.html', note)]
             src, dst = self.path('in.epub'), self.path('out.epub')
             make_epub(src, docs, [('Contents', 'contents.html'), ('1', 'ch1.html'), ('Notes', 'notes.html')])
-            footnotes.fix_file(src, dst, log=lambda m: None)
+            footnotes.fix_file(src, dst, log=lambda m: None, epub_version='3')
             if os.path.exists(dst):
                 out = read_docs(dst)[0]
                 self.assertNotIn('noteref', out['contents.html'], note)
@@ -1571,7 +1680,7 @@ class Footnotes(unittest.TestCase):
                 ('notes.html', '<p id="n1">A note about the first poem. <sup><a href="ch1.html#t1">1</a></sup></p>')]
         src, dst = self.path('in.epub'), self.path('out.epub')
         make_epub(src, docs, [('Contents', 'contents.html'), ('1', 'ch1.html'), ('Notes', 'notes.html')])
-        footnotes.fix_file(src, dst, log=lambda m: None)
+        footnotes.fix_file(src, dst, log=lambda m: None, epub_version='3')
         if os.path.exists(dst):
             out = read_docs(dst)[0]
             self.assertNotIn('noteref', out['contents.html'])
@@ -1636,7 +1745,7 @@ class Footnotes(unittest.TestCase):
                            ('notes.html', '<p>A note about the first poem. <sup><a href="ch1.html#t1">1</a></sup></p>')]
             src, dst = self.path('in.epub'), self.path('out.epub')
             make_epub(src, book, [('Contents', 'contents.html'), ('1', 'ch1.html'), ('Notes', 'notes.html')])
-            footnotes.fix_file(src, dst, log=lambda m: None)
+            footnotes.fix_file(src, dst, log=lambda m: None, epub_version='3')
             if os.path.exists(dst):
                 out = read_docs(dst)[0]
                 self.assertNotIn('<aside', out['ch1.html'], chapter)
@@ -1682,7 +1791,7 @@ class Footnotes(unittest.TestCase):
         with zipfile.ZipFile(src, 'w') as z:
             for n, data in files.items():
                 z.writestr(n, data, compress_type=zipfile.ZIP_STORED if n == 'mimetype' else zipfile.ZIP_DEFLATED)
-        self.assertEqual(footnotes.fix_file(src, dst, log=lambda m: None)[0], 2)
+        self.assertEqual(footnotes.fix_file(src, dst, log=lambda m: None, epub_version='3')[0], 2)
 
     def test_note_with_a_table_inside_is_a_note(self):
         pairs, _, _ = self.fix([
@@ -1730,7 +1839,7 @@ class Footnotes(unittest.TestCase):
         self.assertEqual(pairs, 1)
         self.assertIn('<a href="text.html#r1">1</a>. The note.', read_docs(dst)[0]['notes.html'])
         again = self.path('again.epub')
-        self.assertEqual(footnotes.fix_file(dst, again, log=lambda m: None), (0, 0))
+        self.assertEqual(footnotes.fix_file(dst, again, log=lambda m: None, epub_version='3'), (0, 0))
 
     def test_reference_without_an_id_gets_one_for_the_number_link(self):
         pairs, _, dst = self.fix([
@@ -1764,7 +1873,7 @@ class Footnotes(unittest.TestCase):
         pairs, _, dst = self.fix(docs, toc)
         again = self.path('again.epub')
         if pairs:
-            self.assertEqual(footnotes.fix_file(dst, again, log=lambda m: None), (0, 0))
+            self.assertEqual(footnotes.fix_file(dst, again, log=lambda m: None, epub_version='3'), (0, 0))
         return pairs, (read_docs(dst)[0] if pairs else {})
 
     def test_back_link_that_carries_the_note_id_keeps_the_id(self):
@@ -2064,6 +2173,28 @@ class CommandLine(unittest.TestCase):
         dst = self.book('fixed.epub', [('text.html', '<p>Old.</p>')])
         status, _ = self.run_main('fix', src, dst)
         self.assertEqual(status, 2)
+
+    def test_version_override_for_fix_fixall_and_survey(self):
+        src = self.book('in.epub', TWO_WAY)
+        for version, saved in [('2', '3'), ('3', '2')]:
+            with self.subTest(version=version), patch('calibre.ebooks.conversion.config.load_defaults',
+                                                     return_value={'epub_version': saved}):
+                directory = os.path.join(self.tmp.name, version)
+                os.mkdir(directory)
+                dst = os.path.join(directory, 'fixed.epub')
+                self.assertEqual(self.run_main('--epub-version', version, 'fix', src, dst)[0], 0)
+                self.assertEqual(self.run_main('fixall', directory, src, '--epub-version', version)[0], 0)
+                for path in (dst, os.path.join(directory, 'in.epub')):
+                    docs, opf = read_docs(path)
+                    self.assertRegex(opf, r'<package[^>]*version="%s[.]0"' % version)
+                    self.assertEqual(count(NOTEREF, docs), 2 if version == '3' else 0)
+                status, output = self.run_main('survey', '--epub-version', version, dst)
+                self.assertEqual(status, 0)
+                self.assertEqual(json.loads(output)['todo'], 0)
+                if version == '2':
+                    status, output = self.run_main('survey', dst)
+                    self.assertEqual(status, 0)
+                    self.assertEqual(json.loads(output)['todo'], 2)
 
     def test_fixall_keeps_books_with_the_same_name_apart(self):
         a = self.book('a/Collected.epub', TWO_WAY)

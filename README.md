@@ -1,27 +1,33 @@
-# Kindle Pop-up Footnotes
+# Pop-up Footnotes
 
-A [calibre](https://calibre-ebook.com) plugin that adds footnote markup to EPUB and AZW3 books and reshapes the notes it recognises, so that a Kindle shows them as pop-ups.
+A [calibre](https://calibre-ebook.com) plugin that prepares notes in EPUB and AZW3 books for pop-up display. A reader reported that the processed notes also appeared inline in KOReader and Kobalt.
 
 ![Three Kindle screenshots: the page with the note number circled; before the plugin, tapping it jumps to the notes page; after, the note opens in a pop-up](https://github.com/user-attachments/assets/5c9450ed-e594-4c70-81e8-97eb60750fb8)
 
-It does two things. It marks references and notes with the EPUB 3 footnote markup (`epub:type="noteref"` and `epub:type="footnote"`), which calibre's own conversion does not add. And it reshapes each note the way Amazon's [Kindle Publishing Guidelines](https://kindlegen.s3.amazonaws.com/AmazonKindlePublishingGuidelines.pdf) (section 11.3.12) show it: the note starts with its number, which links back to the reference.
+Each recognised note starts with its number as a link back to the text, as shown in the [Kindle Publishing Guidelines](https://kindlegen.s3.amazonaws.com/AmazonKindlePublishingGuidelines.pdf) (section 11.3.12).
 
-The second part matters for books copied to a Kindle over USB. Tested on a Kindle with calibre-made MOBI and AZW3 files, the device ignores the footnote markup and shows a note from its target up to the next link. A "Back" link at the end of a note, or a number heading before the next note, then leaks into the pop-up; a note that starts with its number link does not.
+The position of the link matters for books copied to a Kindle over USB. Tested on a Kindle with calibre-made MOBI and AZW3 files, the device ignores the footnote markup and shows a note from its target up to the next link. A "Back" link at the end of a note, or a number heading before the next note, then leaks into the pop-up; a note that starts with its number link does not.
+
+## If pop-ups do not work on your reader
+
+In calibre, open **Preferences → Output options → EPUB output**, set **EPUB version** to **3**, then convert the book to EPUB again and transfer the new copy to your reader. Some readers use EPUB 3 footnote markup to display pop-ups. With calibre's default setting of **2**, the plugin keeps EPUB 2 books in EPUB 2 and reshapes their notes. Books already in EPUB 3 receive footnote markup with either setting.
+
+<!-- Screenshot of calibre's EPUB version setting goes here. -->
 
 ## What it does
 
 The plugin runs on every EPUB or AZW3 file added to the library, and on the final file of every conversion to EPUB or AZW3. That includes the conversion calibre performs before emailing a book. For each book it:
 
-- marks each recognised reference as `noteref` and each note as `footnote`, turning the note's block into an `<aside>` (a note that is a list item stays an `<li>`);
-- upgrades an EPUB 2 book to EPUB 3 with calibre's own upgrade code, keeping the NCX table of contents;
+- in EPUB 3 and AZW3, marks each recognised reference with `epub:type="noteref"` and each note with `epub:type="footnote"`, turning the note's block into an `<aside>` (a note that is a list item stays an `<li>`);
+- upgrades an EPUB 2 book that needs footnote markup only when calibre's EPUB output version is set to 3, keeping the NCX table of contents;
 - folds a heading containing only the note's number into the note, removes short back links at the end of the note (such as "Back" or "Вернуться"), and starts the note with its number as a link back when it does not already start with one;
 - leaves the file untouched when there is nothing to mark or reshape.
 
 It recognises these ways of writing footnotes:
 
-- **Two-way links.** The reference links to the note and the note links back to it, also when the back link points at a wrapper around the reference or an empty anchor just before it, as in calibre's conversion of old MOBI 6 files. A reference may also link to a whole file that holds its note (`href="note16.html"`, with no `#id`) when the file holds only that note, in one element, and the note links back to the reference; the plugin then points the reference at the note. Link targets marked with `<a name>`, as in HTML saved from Word or LibreOffice and in older Project Gutenberg books, count like ids. The reference is identified by marker text (such as `1`, `[12]`, `(3)`, `¹`, `*` or `iv`), superscript markup or a `noteref` type; a reference without superscript markup must also sit in running text. Contributors can find the rules for telling the reference from the note's label in `find_pairs()` in `plugin/footnotes.py`.
+- **Two-way links.** The reference links to the note and the note links back to it, also when the back link points at a wrapper around the reference or an empty anchor just before it, as in calibre's conversion of old MOBI 6 files. A reference may also link to a whole file that holds its note (`href="note16.html"`, with no `#id`) when the file holds only that note, in one element, and the note links back to the reference; when adding footnote markup, the plugin then points the reference at the note. Link targets marked with `<a name>`, as in HTML saved from Word or LibreOffice and in older Project Gutenberg books, count like ids. The reference is identified by marker text (such as `1`, `[12]`, `(3)`, `¹`, `*` or `iv`), superscript markup or a `noteref` type; a reference without superscript markup must also sit in running text. Contributors can find the rules for telling the reference from the note's label in `find_pairs()` in `plugin/footnotes.py`.
 - **Typed one-way links.** A reference without a link back counts when the book types both the reference (`epub:type="noteref"` or `role="doc-noteref"`) and the note (`epub:type="footnote"` or `"endnote"`, or `role="doc-footnote"` or `"doc-endnote"`), as pandoc's EPUB 3 output does. Untyped one-way links are left alone: nothing tells a note from a numbered paragraph or a page anchor.
-- **Definition lists.** Notes written as `<dl><dt>[1]</dt><dd>text</dd>…</dl>`, as in some technical books. A list is converted only when every `<dt>` in it is a note; each `<dt>` and the `<dd>` elements after it become one note. This also covers calibre's conversion of Word documents, which writes each footnote as a list of its own.
+- **Definition lists.** Notes written as `<dl><dt>[1]</dt><dd>text</dd>…</dl>`, as in some technical books. In EPUB 3 and AZW3, a list is converted only when every `<dt>` in it is a note; each `<dt>` and the `<dd>` elements after it become one note. This also covers calibre's conversion of Word documents, which writes each footnote as a list of its own.
 - **calibre's FB2 conversion.** calibre converts FB2 notes to one-way links that carry the note text in a `title` attribute, with each note as a heading followed by paragraphs. The paragraphs are wrapped into the note. Such a link counts as a note only when its text is a superscript inside the link, which is how calibre writes FB2 links typed as notes (`type="note"`). Untyped FB2 notes may be missed, and untyped cross-references with superscript text inside the link may be mistaken for notes.
 
 Other ways of writing footnotes are not recognised, and unusual layouts can be misread. A note ending with a short link back to its reference can lose the linked words, even when they form part of a sentence. A note labelled `iv.` or `A.` loses its text if the entire text is a link back to its reference. A reference labelled `1.2` becomes `12`. A note number already in superscript is repeated. The tests cover the shapes above, including real calibre conversions of FB2, Word, old MOBI, HTML and Markdown books.
@@ -35,16 +41,18 @@ Some links are left alone:
 
 ## Installation
 
-Download `kindle-popup-footnotes-<version>.zip` from the [latest release](https://github.com/paskal/calibre-kindle-footnotes/releases/latest). In calibre, open Preferences, then Plugins, and choose "Load plugin from file". From the command line:
+If you have version 1.1.0 or earlier, remove **Kindle Pop-up Footnotes** in Preferences → Plugins before installing **Pop-up Footnotes**. calibre treats the two names as separate plugins.
+
+Download `popup-footnotes-<version>.zip` from the [latest release](https://github.com/paskal/calibre-popup-footnotes/releases/latest). In calibre, open Preferences, then Plugins, and choose "Load plugin from file". From the command line:
 
 ```sh
-calibre-customize -a kindle-popup-footnotes-1.0.1.zip   # the version you downloaded
+calibre-customize -a popup-footnotes-1.2.0.zip   # the version you downloaded
 ```
 
 Restart calibre afterwards. To remove the plugin:
 
 ```sh
-calibre-customize -r "Kindle Pop-up Footnotes"
+calibre-customize -r "Pop-up Footnotes"
 ```
 
 The plugin requires calibre 7 or later and is tested with calibre 9.19.
@@ -58,7 +66,13 @@ calibre-debug -e footnotes.py -- survey BOOK.epub
 calibre-debug -e footnotes.py -- fix BOOK.epub FIXED.epub && calibredb add_format BOOK_ID FIXED.epub
 ```
 
-`survey` reports what would be marked. `fix` refuses to overwrite an existing file and exits with status 3 when there is nothing to mark, so `add_format` runs only when a fixed copy was written. `fixall OUTDIR BOOK.epub …` writes a fixed copy of each book that needs one into the existing directory `OUTDIR`, and exits with status 1 if any book failed.
+`survey` reports which references need processing. `fix` refuses to overwrite an existing file and exits with status 3 when the book needs no changes, so `add_format` runs only when a fixed copy was written. `fixall OUTDIR BOOK.epub …` writes a fixed copy of each book that needs one into the existing directory `OUTDIR`, and exits with status 1 if any book failed.
+
+To override the saved preference for one command, pass `--epub-version 2` or `--epub-version 3`. For example:
+
+```sh
+calibre-debug -e footnotes.py -- fix --epub-version 3 BOOK.epub FIXED.epub
+```
 
 ## MOBI
 

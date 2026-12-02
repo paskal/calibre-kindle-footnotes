@@ -1,11 +1,10 @@
 # Copyright (C) 2026 Dmitry Verkhoturov
 # SPDX-License-Identifier: GPL-3.0-only
-"""Mark footnotes in an EPUB or AZW3 book so a Kindle shows them as pop-ups.
+"""Prepare footnotes in an EPUB or AZW3 book for pop-up display.
 
-A footnote is a short link (the reference) to a block of text (the note). The
-reference gets epub:type="noteref" and the note becomes
-<aside epub:type="footnote">; an EPUB is upgraded to EPUB 3, which is what
-Amazon's Send to Kindle conversion needs for pop-up notes. Recognised notes:
+A footnote is a short link (the reference) to a block of text (the note). EPUB 3 and AZW3
+receive footnote markup. EPUB 2 receives only the reshaping unless the EPUB
+output preference or command-line override selects version 3. Recognised notes:
 
 - two-way links: the note links back to its reference (most converters);
 - <dl> notes lists, one <dt>/<dd> group per note;
@@ -335,7 +334,7 @@ def note_text(block):
 
 
 def titled_note(a, target, body):
-    """One-way link that carries the note text in its title (Calibre's own FB2 input does this).
+    """A link that carries the note text in its title (calibre's FB2 input does this).
     Returns the note block, or the note's heading when the note is a heading plus paragraphs."""
     title = norm(a.get('title') or '')[:40]
     if len(title) < 2 or body is None:
@@ -352,18 +351,19 @@ def titled_note(a, target, body):
     return block
 
 
-def wrap_heading_note(h):
-    """<h1 id=x>1</h1><p>..</p> -> <h1>1</h1><aside id=x epub:type=footnote><p>..</p></aside>"""
+def wrap_heading_note(h, mark=True):
+    """Group the paragraphs after an FB2 note heading and move the link target to the group."""
     from lxml import etree
     parent = h.getparent()
-    aside = etree.Element('{%s}aside' % XHTML_NS)
-    aside.set('id', h.get('id'))
-    del h.attrib['id']
-    aside.set(ETYPE, 'footnote')
+    wrapper = etree.Element('{%s}%s' % (XHTML_NS, 'aside' if mark else 'div'))
+    wrapper.set('id', h.attrib.pop('id'))
+    if mark:
+        wrapper.set(ETYPE, 'footnote')
     sibs = heading_note(h)
-    parent.insert(parent.index(h) + 1, aside)
+    parent.insert(parent.index(h) + 1, wrapper)
     for sib in sibs:
-        aside.append(sib)
+        wrapper.append(sib)
+    return wrapper
 
 
 def ref_ids(a):
@@ -558,6 +558,7 @@ def find_pairs(container):
     chapter_like = set()
 
     pairs = []
+    other_citations = []
     for n, root in roots.items():
         for a in root.iter('{%s}a' % XHTML_NS):
             tgt = target_of(n, a)
@@ -603,10 +604,11 @@ def find_pairs(container):
             # reference that opens one is a superscript, typed as a noteref, or points at a declared note
             if opens_block(a) and not is_superscript(a) and not declared:
                 continue
-            # the contents lists the whole file and the link goes to its start: a chapter, unless the file
-            # turns out to hold several notes (decided below). calibre's FB2 output also lists each note
-            # file, but those notes are one-way
-            if two_way and not declared and (tgt[0], None) in toc and at_document_start(block, bodies.get(tgt[0])):
+            titled_block = titled_note(a, target, body)
+            # Reshaping an FB2 note in EPUB 2 adds a leading back link. Its superscript reference still
+            # carries the note text, even when calibre lists the note in the contents or it has a subtitle.
+            reshaped_fb2 = two_way and titled_block is block and local(block) == 'div' and opening_link(block) in backs
+            if two_way and not (declared or reshaped_fb2) and (tgt[0], None) in toc and at_document_start(block, body):
                 chapter_like.add(id(a))
             if not two_way:
                 # a reciprocal link that failed the checks above is not a one-way note either,
@@ -615,31 +617,29 @@ def find_pairs(container):
                         local(b) == 'a' and resolve(container, tgt[0], b.get('href')) in aids
                         for b in target.iter())):
                     continue
-                one_way = titled_note(a, target, body)
-                titled = one_way is not None
+                one_way = titled_block
                 # a reference and a note the book both types (epub:type or a DPUB-ARIA role)
                 if one_way is None and block is not None and local(block) not in HEADINGS and \
                         'noteref' in types_of(a) and declared_note(block) and \
                         MARKER.match(re.sub(r'\s+', '', text_of(a))):
                     one_way = block
                 if one_way is None:
+                    if block is not None and not (in_heading or target_in_toc) and \
+                            in_running_text(a) and MARKER.fullmatch(ntext(a)):
+                        other_citations.append((n, a, tgt[0], block, tgt[1]))
                     continue
                 block = one_way
-            else:
-                titled = False
-            # calibre's AZW3 contents lists every FB2 note heading by id; a one-way FB2 note is a superscript
-            # (titled_note), so its contents entry does not make it a chapter
-            toc_exempt = titled
+            toc_exempt = reshaped_fb2 or (not two_way and titled_block is not None)
             if target_in_toc and not toc_exempt:
                 continue
             if not declared and contents_destination(block, toc, tgt[0],
-                                                     skip_self=toc_exempt and local(block) in HEADINGS):
+                                                     skip_self=toc_exempt and (local(block) in HEADINGS or reshaped_fb2)):
                 continue  # the contents points at the block, or at a wrapper around it: a chapter
             if len(note_text(block)) > MAX_NOTE_TEXT:
                 continue
             # a note holds a heading only as its leading label ("1"); a block with a real heading is a chapter or
             # a section (calibre's FB2 heading notes are the heading's siblings and are not checked here)
-            if local(block) not in HEADINGS and not declared and has_title(block):
+            if local(block) not in HEADINGS and not declared and not reshaped_fb2 and has_title(block):
                 continue
             if block is a or a in note_elements(block):
                 continue
@@ -683,7 +683,7 @@ def find_pairs(container):
     for n, a, tn, block, frag in pairs:
         targets.setdefault(block, set()).add(frag)
     shared = {b for b, frags in targets.items() if len(frags) > 1}
-    pairs = [p[:4] for p in pairs if p[3] not in shared]
+    pairs = [p for p in pairs if p[3] not in shared]
     # a reference that sits inside another note is that note's back link, not a reference
     inside = set()
     for p in pairs:
@@ -706,7 +706,15 @@ def find_pairs(container):
         if not lists[dl]:
             bad.add(b)
     pairs = [p for p in pairs if p[3] not in bad]
-    return pairs, len(shared)
+    if other_citations:
+        # A note may link back to just one citation. Other occurrences of the same marker in prose
+        # can cite it too, once an independent pair confirms the exact destination.
+        confirmed = {(tn, frag, block, ntext(a)) for n, a, tn, block, frag in pairs}
+        for n, a, tn, block, frag in other_citations:
+            if a not in inside and (tn, frag, block, ntext(a)) in confirmed:
+                pairs.append((n, a, tn, block, frag))
+        pairs.sort(key=lambda p: order[p[1]])
+    return [p[:4] for p in pairs], len(shared)
 
 
 def has_title(block):
@@ -824,8 +832,13 @@ def opening_link(note):
             if WORD.search(kid.tail or ''):
                 return 'words'
         return None
-    found = walk(note)
-    return found if found is not None and not isinstance(found, str) else None
+    for part in dt_group(note) if local(note) == 'dt' else (note,):
+        found = walk(part)
+        if found is not None:
+            return None if isinstance(found, str) else found
+        if WORD.search(part.tail or ''):
+            break
+    return None
 
 
 def starts_with_link(container, tn, note, refs):
@@ -892,11 +905,12 @@ def final_note(container, n, a, index):
     return None if el is None else next((x for x in [el, *el.iterancestors()] if is_note(x)), None)
 
 
-def by_note(container, pairs, index):
+def by_note(container, pairs, marked):
     """Each note once, with every reference that points at it, in reading order: [(note, tn, [(n, a), ...])]."""
     out = {}
-    for n, a, tn, b in pairs:
-        note = final_note(container, n, a, index)
+    index = {}
+    for n, a, tn, block in pairs:
+        note = final_note(container, n, a, index) if marked else block
         if note is not None:
             out.setdefault(id(note), (note, tn, []))[2].append((n, a))
     return list(out.values())
@@ -911,6 +925,14 @@ def tidy_note(container, note, tn, cites, dry=False):
     notes in this shape."""
     from lxml import etree
     changed = False
+    if local(note) in HEADINGS:
+        # The FB2 reference targets a heading followed by the note's paragraphs.
+        if dry:
+            return True
+        note = wrap_heading_note(note, mark=False)
+        changed = True
+    # In EPUB 2 the term holds the number and its descriptions hold the text.
+    descriptions = dt_group(note)[1:] if local(note) == 'dt' else []
     n, a = cites[0]
     refs = {(m, i) for m, r in cites for i in ref_ids(r)}
     number = re.sub(r'[\[\]()\s.]', '', text_of(a)) or norm(text_of(a))
@@ -919,13 +941,14 @@ def tidy_note(container, note, tn, cites, dry=False):
     # 1. short back links at the very end of the note, last first, until none is left
     while True:
         opener = opening_link(note)
-        b = next((x for x in reversed(list(note.iter('{%s}a' % XHTML_NS))) if links_back(container, tn, x, refs)
-                  and x is not opener and len(norm(text_of(x))) <= 30 and trailing(x, note)), None)
+        end = next((p for p in reversed(descriptions) if text_of(p) or any(local(x) in CONTENT for x in p.iter())), note)
+        b = next((x for x in reversed(list(end.iter('{%s}a' % XHTML_NS))) if links_back(container, tn, x, refs)
+                  and x is not opener and len(norm(text_of(x))) <= 30 and trailing(x, end)), None)
         if b is None:
             break
         holder = b.getparent()
-        gone = holder if holder is not note and holder.getparent() is not None and only_holds(holder, b) else b
-        rest = norm(text_of(note)).replace(norm(text_of(gone)), '', 1)
+        gone = holder if holder is not end and holder.getparent() is not None and only_holds(holder, b) else b
+        rest = norm(' '.join(text_of(p) for p in (note, *descriptions))).replace(norm(text_of(gone)), '', 1)
         if opener is not None and links_back(container, tn, opener, refs):
             rest = rest.replace(norm(text_of(opener)), '', 1)  # the number label is not the note's text
         rest = re.sub(r'^[\W_]*(\d{1,4}|[*\u2020\u2021\u00a7]{1,3}|[a-z])(?!\w)', '', rest)  # nor is a plain one
@@ -1032,21 +1055,32 @@ def unmarked(pairs):
             not ('noteref' in types_of(p[1], marked=True) and is_note(p[3], marked=True))]
 
 
-def fix_container(container, log=print):
-    """Mark footnotes in a container. Returns (pairs marked, notes) and leaves the container
-    untouched (nothing dirtied) when there is nothing to mark."""
+def add_note_markup(container, epub_version):
+    """AZW3 and EPUB 3 always take markup. EPUB 2 follows the output preference."""
+    if container.book_type == 'azw3' or container.opf_version_parsed.major >= 3:
+        return True
+    if epub_version is None:
+        from calibre.ebooks.conversion.config import load_defaults
+        epub_version = load_defaults('epub_output').get('epub_version', '2')
+    return epub_version == '3'
+
+
+def fix_container(container, log=print, epub_version=None):
+    """Return counts of processed references and notes. A book requiring no changes stays untouched."""
     from calibre.ebooks.oeb.parse_utils import ensure_namespace_prefixes
     from calibre.ebooks.oeb.polish.upgrade import upgrade_book
 
     pairs, shared = find_pairs(container)
-    todo = unmarked(pairs)
     if shared:
         log('footnotes: skipped %d blocks that hold several notes each' % shared)
-    index = {}
-    if not todo and not any(tidy_note(container, note, tn, cites, dry=True)
-                            for note, tn, cites in by_note(container, pairs, index)):
+    if not pairs:
         return 0, 0
-    if container.opf_version_parsed.major < 3:
+    mark = add_note_markup(container, epub_version)
+    todo = unmarked(pairs) if mark else []
+    if mark and container.opf_version_parsed.major < 3:
+        if not todo and not any(tidy_note(container, note, tn, cites, dry=True)
+                                for note, tn, cites in by_note(container, pairs, marked=True)):
+            return 0, 0
         upgrade_book(container, lambda m: None, remove_ncx=False)
         # the upgrade re-parses and replaces documents; find the pairs again on the new trees
         pairs, shared = find_pairs(container)
@@ -1081,17 +1115,17 @@ def fix_container(container, log=print):
         block.set(ETYPE, ' '.join(btypes + ['footnote']))
     for dl in lists:
         dl_to_asides(dl)
-    tidied = 0
-    index = {}  # built after marking: the wraps above moved ids
-    for note, tn, cites in by_note(container, pairs, index):
+    processed_refs = {a for n, a, tn, block in todo}
+    for note, tn, cites in by_note(container, pairs, marked=mark):
         if tidy_note(container, note, tn, cites):
             changed.update([tn] + [m for m, r in cites])
-            tidied += 1
+            processed_refs.update(a for n, a in cites)
     for n in changed:
-        root = ensure_namespace_prefixes(container.parsed(n), {'epub': EPUB_NS})
-        container.replace(n, root)
+        if mark:
+            root = ensure_namespace_prefixes(container.parsed(n), {'epub': EPUB_NS})
+            container.replace(n, root)
         container.dirty(n)
-    return max(len(todo), tidied), max(len(notes), tidied)
+    return len(processed_refs), len({block for n, a, tn, block in pairs if a in processed_refs})
 
 
 def open_book(src, tdir):
@@ -1102,21 +1136,26 @@ def open_book(src, tdir):
     return get_container(src, log=quiet, tdir=tdir, tweak_mode=True)
 
 
-def fix_file(src, dst, log=print):
+def fix_file(src, dst, log=print, epub_version=None):
     """Write the fixed book to dst and return (pairs, notes); (0, 0) and no dst when nothing to do."""
     import tempfile
     with tempfile.TemporaryDirectory() as tdir:
         container = open_book(src, tdir)
-        pairs, notes = fix_container(container, log)
+        pairs, notes = fix_container(container, log, epub_version)
         if pairs:
             container.commit(dst)
     return pairs, notes
 
 
-def survey(container):
+def survey(container, epub_version=None):
     """Read-only description of what fix_container would do, for reports."""
     pairs, shared = find_pairs(container)
-    todo = unmarked(pairs)
+    mark = add_note_markup(container, epub_version)
+    pending = {p[1] for p in unmarked(pairs)} if mark else set()
+    for note, tn, cites in by_note(container, pairs, marked=mark):
+        if tidy_note(container, note, tn, cites, dry=True):
+            pending.update(a for n, a in cites)
+    todo = [p for p in pairs if p[1] in pending]
     sample = [(text_of(a)[:10], text_of(b)[:70]) for n, a, tn, b in todo[:: max(1, len(todo) // 6)]]
     tags = {}
     for p in todo:
@@ -1127,35 +1166,45 @@ def survey(container):
 
 def main(args):
     """Command line: survey BOOK..., fix SRC DST, fixall OUTDIR BOOK... Returns the exit status."""
+    import argparse
     import json
     import os
     import tempfile
     if args and args[0] == '--':
         args = args[1:]
-    wanted = {'survey': lambda n: n >= 1, 'fix': lambda n: n == 2, 'fixall': lambda n: n >= 2}
-    if not args or args[0] not in wanted or not wanted[args[0]](len(args) - 1):
-        print('usage: survey BOOK... | fix SRC DST | fixall OUTDIR BOOK...')
+    parser = argparse.ArgumentParser(usage='%(prog)s [--epub-version 2|3] {survey BOOK... | fix SRC DST | fixall OUTDIR BOOK...}')
+    parser.add_argument('--epub-version', choices=('2', '3'), help="override calibre's EPUB output version")
+    parser.add_argument('command', choices=('survey', 'fix', 'fixall'))
+    parser.add_argument('paths', nargs='*')
+    try:
+        options = parser.parse_intermixed_args(args)
+    except SystemExit as e:
+        return e.code
+    paths = options.paths
+    if not paths or (options.command == 'fix' and len(paths) != 2) or (options.command == 'fixall' and len(paths) < 2):
+        parser.print_usage()
         return 2
     status = 0
-    if args[0] == 'survey':
-        for p in args[1:]:
+    if options.command == 'survey':
+        for p in paths:
             try:
                 with tempfile.TemporaryDirectory() as tdir:
-                    print(json.dumps({'file': p, **survey(open_book(p, tdir))}, ensure_ascii=False))
+                    print(json.dumps({'file': p, **survey(open_book(p, tdir), options.epub_version)}, ensure_ascii=False))
             except Exception as e:
                 print(json.dumps({'file': p, 'error': repr(e)}, ensure_ascii=False))
                 status = 1
-    elif args[0] == 'fix':
-        if os.path.exists(args[2]):
-            print('refusing to overwrite %s' % args[2])
+    elif options.command == 'fix':
+        src, dst = paths
+        if os.path.exists(dst):
+            print('refusing to overwrite %s' % dst)
             return 2
-        pairs, notes = fix_file(args[1], args[2])
+        pairs, notes = fix_file(src, dst, epub_version=options.epub_version)
         print(json.dumps({'pairs': pairs, 'notes': notes}))
         # nothing written: exit non-zero so "fix A B && calibredb add_format ID B" stops
         status = 0 if pairs else 3
     else:
-        outdir, used = args[1], set()
-        for p in args[2:]:
+        outdir, used = paths[0], set()
+        for p in paths[1:]:
             base, ext = os.path.splitext(os.path.basename(p))
             name, k = base + ext, 1
             while name in used or os.path.exists(os.path.join(outdir, name)):
@@ -1163,7 +1212,7 @@ def main(args):
                 name = '%s-%d%s' % (base, k, ext)
             used.add(name)
             try:
-                pairs, notes = fix_file(p, os.path.join(outdir, name))
+                pairs, notes = fix_file(p, os.path.join(outdir, name), epub_version=options.epub_version)
                 print(json.dumps({'file': p, 'out': os.path.join(outdir, name) if pairs else None,
                                   'pairs': pairs, 'notes': notes}, ensure_ascii=False))
             except Exception as e:

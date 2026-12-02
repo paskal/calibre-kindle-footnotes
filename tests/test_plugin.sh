@@ -9,9 +9,10 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export CALIBRE_CONFIG_DIRECTORY="$tmp/config"
-name="Kindle Pop-up Footnotes"
+name="Pop-up Footnotes"
 failed=0
 
+epub_version() { unzip -p "$1" '*.opf' | sed -n 's/.*<package[^>]* version="\([0-9.]*\)".*/\1/p'; }
 epub_refs() { unzip -p "$1" '*.html' '*.xhtml' '*.htm' 2>/dev/null | grep -o 'epub:type="noteref"' | wc -l | tr -d ' '; }
 azw3_notes() {
 	mkdir -p "$tmp/inspect" && (cd "$tmp/inspect" && "${bin}calibre-debug" --inspect-mobi "$1" >/dev/null 2>&1)
@@ -32,7 +33,10 @@ azw3_note_ids() {
 	rm -rf "$tmp/inspect"
 }
 check() {
-	if [ "$2" = "$3" ]; then echo "ok   $1: $2"; else echo "FAIL $1: got $2, want $3"; failed=1; fi
+	if [ "$2" = "$3" ]; then echo "ok   $1: $2"; else
+		echo "FAIL $1: got $2, want $3"
+		failed=1
+	fi
 }
 
 "$root/build.sh" "$tmp/plugin.zip" >/dev/null
@@ -40,10 +44,22 @@ check() {
 "${bin}calibre-debug" -e "$root/tests/make_sample.py" -- "$tmp/sample.epub"
 check "sample has no markup" "$(epub_refs "$tmp/sample.epub")" 0
 
+# With calibre's stock preference, an EPUB 2 keeps its version and gets a leading number link.
+"${bin}ebook-convert" "$tmp/sample.epub" "$tmp/default.epub" >/dev/null 2>&1
+check "default EPUB version" "$(epub_version "$tmp/default.epub")" 2.0
+check "default EPUB has no footnote markup" "$(epub_refs "$tmp/default.epub")" 0
+check "default EPUB starts both notes with back links" "$(unzip -p "$tmp/default.epub" '*.html' '*.xhtml' 2>/dev/null | grep -Eo '<a [^>]*href="[^"]*#r[12]"[^>]*>[12]</a>' | wc -l | tr -d ' ')" 2
+"${bin}ebook-convert" "$tmp/sample.epub" "$tmp/default.azw3" >/dev/null 2>&1
+check "AZW3 with EPUB version 2" "$(azw3_notes "$tmp/default.azw3")" 2
+"${bin}ebook-convert" "$root/tests/sample.fb2" "$tmp/fb2-v2.epub" >/dev/null 2>&1
+check "FB2 first converted with EPUB version 2" "$(epub_version "$tmp/fb2-v2.epub")" 2.0
+
+"${bin}calibre-debug" -c 'from calibre.ebooks.conversion.config import GuiRecommendations, save_defaults; save_defaults("epub_output", GuiRecommendations({"epub_version": "3"}))'
 "${bin}ebook-convert" "$tmp/sample.epub" "$tmp/on.epub" >/dev/null 2>&1
 check "conversion to EPUB" "$(epub_refs "$tmp/on.epub")" 2
+check "requested EPUB version" "$(epub_version "$tmp/on.epub")" 3.0
 "${bin}ebook-convert" "$tmp/sample.epub" "$tmp/on.azw3" >/dev/null 2>&1
-check "conversion to AZW3" "$(azw3_notes "$tmp/on.azw3")" 2
+check "AZW3 with EPUB version 3" "$(azw3_notes "$tmp/on.azw3")" 2
 # calibredb refuses to run while the calibre GUI is open, even on another library
 if "${bin}calibredb" --with-library "$tmp/library" add "$tmp/sample.epub" >"$tmp/add.log" 2>&1; then
 	check "adding to a library" "$(epub_refs "$(find "$tmp/library" -name '*.epub')")" 2
@@ -59,6 +75,10 @@ fi
 check "FB2 converted to EPUB" "$(epub_note_ids "$tmp/fb2.epub")" "n_1,n_2"
 "${bin}ebook-convert" "$root/tests/sample.fb2" "$tmp/fb2.azw3" >/dev/null 2>&1
 check "FB2 converted to AZW3" "$(azw3_note_ids "$tmp/fb2.azw3")" "n_1,n_2"
+"${bin}ebook-convert" "$tmp/fb2-v2.epub" "$tmp/fb2-upgraded.epub" >/dev/null 2>&1
+check "FB2 notes after EPUB 2 to EPUB 3" "$(epub_note_ids "$tmp/fb2-upgraded.epub")" "n_1,n_2"
+"${bin}ebook-convert" "$tmp/fb2-v2.epub" "$tmp/fb2-upgraded.azw3" >/dev/null 2>&1
+check "FB2 notes after EPUB 2 to AZW3" "$(azw3_note_ids "$tmp/fb2-upgraded.azw3")" "n_1,n_2"
 
 # a Word document without heading styles: calibre builds the contents from its footnote links
 python3 "$root/tests/make_docx.py" "$tmp/notes.docx"

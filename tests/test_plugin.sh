@@ -41,6 +41,7 @@ check() {
 
 "$root/build.sh" "$tmp/plugin.zip" >/dev/null
 "${bin}calibre-customize" -a "$tmp/plugin.zip" >/dev/null
+check "installed version supersedes the 1.2 betas" "$("${bin}calibre-debug" -c 'from calibre.customize.ui import find_plugin; print(find_plugin("Pop-up Footnotes").version >= (1, 3, 0))')" True
 "${bin}calibre-debug" -e "$root/tests/make_sample.py" -- "$tmp/sample.epub"
 check "sample has no markup" "$(epub_refs "$tmp/sample.epub")" 0
 

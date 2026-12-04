@@ -135,6 +135,653 @@ class Footnotes(unittest.TestCase):
             for a in root.iter('{http://www.w3.org/1999/xhtml}a'):
                 self.assertFalse([x for x in a.iterancestors('{http://www.w3.org/1999/xhtml}a')], 'link inside a link in %s' % name)
 
+    def test_symmetric_redacted_references_preserve_reading_paragraph(self):
+        for prefix, note_prefix in [('[■■] ', ''), ('Chapter prose ', 'Other prose ')]:
+            docs = [('text.html', '<p>Ordinary beginning.</p><p>%s<a id="r" href="n.html#n">1</a> Reading text.</p>' % prefix),
+                    ('n.html', '<p>%s<a id="n" href="text.html#r"><sup>1</sup></a> The note.</p>' % note_prefix)]
+            self.assertEqual(self.fix(docs)[:2], (0, 0))
+
+    def test_indesign_reference_in_redactions_has_a_matching_publisher_note(self):
+        docs = [('text.html', '<p>Ordinary beginning.</p><p>[■■] <span id="r"><a class="_idFootnoteLink" '
+                              'href="n.html#n">3</a></span> [■■]</p>'),
+                ('n.html', '<p class="footnote"><a id="n" href="text.html#r"><sup>3</sup></a>. Redacted source.</p>')]
+        pairs, _, dst = self.fix(docs)
+        self.assertEqual(pairs, 1)
+        out = read_docs(dst)[0]
+        self.assertNotIn('<aside', out['text.html'])
+        self.assertIn('epub:type="noteref"', out['text.html'])
+        self.assertIn('<aside', out['n.html'])
+
+    def test_number_only_popups_retarget_shared_citations_and_keep_anchor(self):
+        docs = [('text.html', '<p>Here <a id="r" href="n.html#n">[4]</a> and again <a href="n.html#n">[4]</a>. '
+                              '<a href="n.html#n">Original number</a>.</p>'),
+                ('n.html', '<p id="n-whole-note">Ordinary paragraph.</p><p><a id="n" href="text.html#r">4.</a> Full note.</p>')]
+        pairs, _, dst = self.fix(docs)
+        self.assertEqual(pairs, 2)
+        out = read_docs(dst)[0]
+        self.assertEqual(out['text.html'].count('href="n.html#n-whole-note-2"'), 2)
+        self.assertIn('href="n.html#n">Original number', out['text.html'])
+        self.assertRegex(out['n.html'], r'<a[^>]*id="n"[^>]*href="text.html#r"[^>]*>4\.</a> Full note\.')
+
+    def test_direct_note_link_uses_reciprocity_with_different_printed_markers(self):
+        docs = [('text.html', '<p>Book <a id="r" href="n.html#label">†</a>.</p>'),
+                ('n.html', '<p><a id="label" href="text.html#r">*</a> Actual note.</p>')]
+        _, _, dst = self.fix(docs)
+        out = read_docs(dst)[0]
+        self.assertIn('href="n.html#label-whole-note"', out['text.html'])
+        self.assertIn('href="text.html#r">*</a>', out['n.html'])
+
+    def test_direct_note_link_to_first_paragraph_includes_the_rest(self):
+        docs = [('text.html', '<p>Book <a id="r" role="doc-noteref" href="n.html#start">1</a>. '
+                              '<a href="n.html#start">First paragraph</a>.</p>'),
+                ('n.html', '<aside role="doc-footnote" id="whole"><p id="start"><a href="text.html#r">1</a> First.</p>'
+                           '<p>More prose.</p></aside>')]
+        _, _, dst = self.fix(docs)
+        out = read_docs(dst)[0]
+        self.assertIn('href="n.html#whole"', out['text.html'])
+        self.assertIn('href="n.html#start">First paragraph', out['text.html'])
+
+    def test_dedicated_heading_contains_the_whole_note(self):
+        docs = [('text.html', '<p>Book<a href="note.html#n" id="r">*</a> and '
+                              '<a id="ch" href="appendix.html#title">2</a>.</p>'),
+                ('note.html', '<h2 id="n" class="footnote"><sup><a href="text.html#r">*</a></sup> '
+                              'A blue <i>shell</i>.</h2>'),
+                ('appendix.html', '<h2 id="title" class="footnote"><a href="text.html#ch">2</a> Appendix</h2><p>Chapter prose.</p>')]
+        pairs, _, dst = self.fix(docs)
+        self.assertEqual(pairs, 1)
+        out = read_docs(dst)[0]
+        self.assertRegex(out['note.html'], r'(?s)<aside[^>]*id="n"[^>]*>.*<h2.*A blue <i>shell</i>\.</h2>.*</aside>')
+        self.assertNotIn('<aside', out['appendix.html'])
+
+    def test_continuations_stop_before_the_next_note_or_ordinary_prose(self):
+        docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">2</a>, then <a id="s" href="notes.html#m">3</a>.</p>'),
+                ('notes.html', '<p class="footnote" id="n"><a href="text.html#r">2</a> Copper.</p>'
+                               '<p class="footnotei"><em>Silver.</em></p><p class="footnote" id="m">'
+                               '<a href="text.html#s">3</a> Green.</p><p>Ordinary prose.</p>')]
+        _, _, dst = self.fix(docs)
+        from lxml import etree
+        tree = etree.fromstring(read_docs(dst)[0]['notes.html'].encode())
+        notes = tree.xpath('//*[local-name()="aside"]')
+        self.assertEqual(len(notes), 2)
+        self.assertEqual(' '.join(notes[0].itertext()).split(), ['2', 'Copper.', 'Silver.'])
+        self.assertEqual(''.join(notes[1].itertext()).split(), ['3', 'Green.'])
+        self.assertEqual(notes[1].getnext().text, 'Ordinary prose.')
+
+    def test_dedicated_file_keeps_verse_and_its_return_destination(self):
+        docs = [('text.html', '<p>Here <a id="r" href="footnote1.html#n">1</a>.</p>'),
+                ('footnote1.html', '<div><p class="footnote" id="n"><a href="text.html#r">1</a> Verse.</p>'
+                                   '<p class="verse">One.</p><p id="last" class="verse">Two.</p></div>'),
+                ('footnote2.html', '<p class="footnote"><a href="footnote1.html#last">*</a> Related note.</p>')]
+        _, _, dst = self.fix(docs)
+        from lxml import etree
+        tree = etree.fromstring(read_docs(dst)[0]['footnote1.html'].encode())
+        aside, = tree.xpath('//*[local-name()="aside"]')
+        self.assertEqual([footnotes.text_of(p) for p in aside], ['1 Verse.', 'One.', 'Two.'])
+        self.assertEqual(aside[-1].get('id'), 'last')
+
+    def test_continuation_does_not_absorb_unmarked_numbered_note(self):
+        docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">1</a>.</p>'),
+                ('notes.html', '<p class="footnote" id="n"><a href="text.html#r">1</a> First.</p>'
+                               '<p class="footnote">2 A separate unlinked note.</p>')]
+        _, _, dst = self.fix(docs)
+        from lxml import etree
+        tree = etree.fromstring(read_docs(dst)[0]['notes.html'].encode())
+        aside, = tree.xpath('//*[local-name()="aside"]')
+        self.assertEqual(footnotes.text_of(aside), '1 First.')
+        self.assertEqual(footnotes.text_of(aside.getnext()), '2 A separate unlinked note.')
+
+    def test_explicit_continuations_keep_leading_numbers_and_links(self):
+        from lxml import etree
+        docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">1</a> and '
+                              '<a id="s" href="notes.html#m">2</a>.</p>'),
+                ('notes.html', '<p class="footnote" id="n"><a href="text.html#r">1</a> Copper.</p>'
+                               '<p class="footnote-cont">1865 was the year.</p>'
+                               '<p class="footnotei"><a href="https://example.org">The source</a> gives details.</p>'
+                               '<p class="footnotetext">3 more examples.</p>'
+                               '<p class="footnote-cont" id="m"><a href="text.html#s">2</a> Silver.</p>')]
+        _, _, dst = self.fix(docs)
+        first, second = etree.fromstring(read_docs(dst)[0]['notes.html'].encode()).findall('.//{*}aside')
+        self.assertEqual([footnotes.text_of(p) for p in first],
+                         ['1 Copper.', '1865 was the year.', 'The source gives details.', '3 more examples.'])
+        self.assertEqual(footnotes.text_of(second), '2 Silver.')
+
+    def test_section_labels_stay_between_notes(self):
+        from lxml import etree
+        for start, label in [
+                ('p', '<p><b>CHAPTER 2</b></p>'),
+                ('p', '<p><strong>Interlude.</strong></p>'),
+                ('p', '<p>Part Two</p>'),
+                ('p', '<p>Interlude</p>'),
+                ('aside', '<p %s epub:type="bridgehead">Notes to Chapter Two</p>' % EP),
+                ('aside', '<p %s epub:type="bridgehead" class="footnote-cont">Notes to Chapter Two</p>' % EP),
+                ('aside', '<p>Read the following section.</p>')]:
+            with self.subTest(start=start, label=label):
+                notes = '<{tag} id="n1" role="doc-footnote"><a href="text.html#r1">1</a> First.</{tag}>'
+                notes += label + '<{tag} id="n2" role="doc-footnote"><a href="text.html#r2">2</a> Second.</{tag}>'
+                _, _, dst = self.fix([TWO_WAY[0], ('notes.html', notes.format(tag=start))])
+                first, second = etree.fromstring(read_docs(dst)[0]['notes.html'].encode()).findall('.//{*}aside')
+                self.assertEqual(footnotes.text_of(first), '1 First.')
+                self.assertEqual(footnotes.local(first.getnext()), 'p')
+                self.assertIs(first.getnext().getnext(), second)
+
+    def test_section_label_after_a_notes_heading_stays_between_notes(self):
+        from lxml import etree
+        notes = ('<h1>Notes</h1><p class="endnote" id="n1"><a href="text.html#r1">1</a> First.</p>'
+                 '<p class="endnote"><b>CHAPTER 2</b></p>'
+                 '<p class="endnote" id="n2"><a href="text.html#r2">2</a> Second.</p>')
+        _, _, dst = self.fix([TWO_WAY[0], ('notes.html', notes)])
+        first, second = etree.fromstring(read_docs(dst)[0]['notes.html'].encode()).findall('.//{*}aside')
+        self.assertEqual(footnotes.text_of(first), '1 First.')
+        self.assertEqual(footnotes.text_of(first.getnext()), 'CHAPTER 2')
+
+    def test_shared_continuation_class_does_not_absorb_the_next_note(self):
+        from lxml import etree
+        for cls in ('footnotepara', 'footnotetext'):
+            with self.subTest(cls=cls):
+                docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">1</a>.</p>'),
+                        ('notes.html', '<p class="%s" id="n"><a href="text.html#r">1</a> First.</p>'
+                                       '<p class="%s">2 A separate unlinked note.</p>' % (cls, cls))]
+                _, _, dst = self.fix(docs)
+                aside, = etree.fromstring(read_docs(dst)[0]['notes.html'].encode()).findall('.//{*}aside')
+                self.assertEqual(footnotes.text_of(aside), '1 First.')
+                self.assertEqual(footnotes.text_of(aside.getnext()), '2 A separate unlinked note.')
+
+    def test_comment_between_note_paragraphs_keeps_the_continuation(self):
+        from lxml import etree
+        docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">1</a>.</p>'),
+                ('notes.html', '<p class="footnote" id="n"><a href="text.html#r">1</a> First.</p>'
+                               '<!-- page break --><p class="footnote-cont">More.</p>')]
+        _, _, dst = self.fix(docs)
+        aside, = etree.fromstring(read_docs(dst)[0]['notes.html'].encode()).findall('.//{*}aside')
+        self.assertEqual([footnotes.text_of(p) for p in aside if isinstance(p.tag, str)], ['1 First.', 'More.'])
+        self.assertTrue(any(not isinstance(x.tag, str) for x in aside))
+
+    def test_epub2_reshape_ends_the_note_in_its_last_continuation(self):
+        docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">1</a>.</p>'),
+                ('notes.html', '<p class="footnote" id="n"><a href="text.html#r">1</a> The manuscript calls this '
+                               '<a href="text.html#r">the red edition</a>.</p>'
+                               '<p class="footnote-cont">Second paragraph. <a href="text.html#r">Back</a></p>')]
+        src, dst = self.path('in.epub'), self.path('out.epub')
+        make_epub(src, docs)
+        footnotes.fix_file(src, dst, log=lambda m: None, epub_version='2')
+        out = read_docs(dst)[0]['notes.html']
+        self.assertIn('the red edition</a>.', out)
+        self.assertNotIn('Back', out)
+
+    def test_second_citation_to_the_note_id_is_marked_in_one_pass(self):
+        docs = [('text.html', '<p>A <a id="r" href="n.html#label">1</a> and B <a href="n.html#whole">1</a>.</p>'),
+                ('n.html', '<p id="whole"><a id="label" href="text.html#r">1</a> First note.</p>')]
+        pairs, notes, dst = self.fix(docs)
+        self.assertEqual((pairs, notes), (2, 1))
+        self.assertEqual(read_docs(dst)[0]['text.html'].count('epub:type="noteref"'), 2)
+
+    def test_length_limit_ignores_source_indentation(self):
+        from lxml import etree
+        line = 'x' * 59 + ' '
+        body = ''.join(line + '\n' + ' ' * 12 for _ in range(90))
+        docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">1</a>.</p>'),
+                ('notes.html', '<p class="footnote" id="n"><a href="text.html#r">1</a> First.</p>'
+                               '<p class="footnote-cont">%s</p>' % body)]
+        pairs, _, dst = self.fix(docs)
+        self.assertEqual(pairs, 1)
+        aside, = etree.fromstring(read_docs(dst)[0]['notes.html'].encode()).findall('.//{*}aside')
+        self.assertEqual(len([p for p in aside if isinstance(p.tag, str)]), 2)
+
+    def test_prose_starting_with_a_section_word_continues_the_note(self):
+        from lxml import etree
+        for prose in ('Part of the evidence comes from the 1850 census.', 'Chapter 3 discusses this further.',
+                      'Book reviews disagreed.', '<b>A whole sentence set in bold, which is still part of the note.</b>'):
+            with self.subTest(prose=prose):
+                docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">1</a>.</p>'),
+                        ('notes.html', '<p class="footnote" id="n"><a href="text.html#r">1</a> First.</p>'
+                                       '<p class="footnote">%s</p>' % prose)]
+                _, _, dst = self.fix(docs)
+                aside, = etree.fromstring(read_docs(dst)[0]['notes.html'].encode()).findall('.//{*}aside')
+                self.assertEqual(len([p for p in aside if isinstance(p.tag, str)]), 2)
+
+    def test_shared_continuation_class_groups_prose_but_not_the_next_note(self):
+        from lxml import etree
+        for cls in ('footnotepara', 'footnotetext'):
+            with self.subTest(cls=cls):
+                docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">1</a>.</p>'),
+                        ('notes.html', '<h1>Notes</h1><p class="%s" id="n"><a href="text.html#r">1</a> First.</p>'
+                                       '<p class="%s">Second paragraph of the same note.</p>'
+                                       '<p class="%s">2 A separate note.</p>' % (cls, cls, cls))]
+                _, _, dst = self.fix(docs)
+                aside, = etree.fromstring(read_docs(dst)[0]['notes.html'].encode()).findall('.//{*}aside')
+                self.assertEqual([footnotes.text_of(p) for p in aside], ['1 First.', 'Second paragraph of the same note.'])
+                self.assertEqual(footnotes.text_of(aside.getnext()), '2 A separate note.')
+
+    def test_second_pass_keeps_the_next_note_out_of_a_grouped_note(self):
+        from lxml import etree
+        docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">1</a>.</p>'),
+                ('notes.html', '<p class="footnotepara" id="n"><a href="text.html#r">1</a> First.</p>'
+                               '<p class="footnote-cont">More.</p><p class="footnotepara">2 A separate note.</p>')]
+        _, _, dst = self.fix(docs)  # check_invariants runs the second pass
+        aside, = etree.fromstring(read_docs(dst)[0]['notes.html'].encode()).findall('.//{*}aside')
+        self.assertEqual(footnotes.text_of(aside.getnext()), '2 A separate note.')
+
+    def test_text_before_a_comment_ends_the_note(self):
+        docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">1</a>.</p>'),
+                ('notes.html', '<aside role="doc-footnote" id="n"><p><a href="text.html#r">1</a> First.</p></aside>'
+                               'Stray words<!-- c --><p class="footnote-cont">More.</p>')]
+        src, dst = self.path('in.epub'), self.path('out.epub')
+        make_epub(src, docs)
+        footnotes.fix_file(src, dst, log=lambda m: None, epub_version='3')
+        out = read_docs(dst)[0]['notes.html'] if os.path.exists(dst) else docs[1][1]
+        self.assertIn('Stray words', out)
+        self.assertRegex(out, r'(?s)</aside>\s*Stray words')
+
+    def test_illustrated_reshaped_fb2_note_keeps_its_markup(self):
+        src, middle, dst = (self.path(n) for n in ('in.epub', 'v2.epub', 'v3.epub'))
+        make_epub(src, [
+            ('text.html', '<p>Word<a href="notes.html#n1" title="First note."><sup>[1]</sup></a>.</p>'),
+            ('notes.html', '<h1 id="n1">1</h1><p><img src="pic.png" alt=""/></p><h5>Subtitle</h5><p>First note.</p>'),
+        ], [('Text', 'text.html')])
+        self.assertEqual(footnotes.fix_file(src, middle, epub_version='2'), (1, 1))
+        self.assertEqual(footnotes.fix_file(middle, dst, epub_version='3'), (1, 1))
+
+    def test_superscript_number_touching_its_prose_starts_a_new_note(self):
+        from lxml import etree
+        for cls in ('footnotepara', 'footnote'):
+            with self.subTest(cls=cls):
+                docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">1</a>.</p>'),
+                        ('notes.html', '<h1>Notes</h1><p class="%s" id="n"><a href="text.html#r">1</a> First.</p>'
+                                       '<p class="%s"><sup>2</sup>Second note.</p>' % (cls, cls))]
+                _, _, dst = self.fix(docs)
+                aside, = etree.fromstring(read_docs(dst)[0]['notes.html'].encode()).findall('.//{*}aside')
+                self.assertEqual(footnotes.text_of(aside), '1 First.')
+
+    def test_titled_section_labels_with_punctuation_stay_between_notes(self):
+        from lxml import etree
+        for cls in ('', ' class="endnote"'):
+            for label in ('Chapter 7: The Arrival.', 'Part Two. The Return.', 'Chapter 7: Why Now?',
+                          'Chapter 12: St. Petersburg', 'Chapter 7: U.S. History.'):
+                with self.subTest(cls=cls, label=label):
+                    notes = ('<p%s id="n1"><a href="text.html#r1">1</a> First.</p><p%s>%s</p>'
+                             '<p%s id="n2"><a href="text.html#r2">2</a> Second.</p>' % (cls, cls, label, cls))
+                    _, _, dst = self.fix([TWO_WAY[0], ('notes.html', notes)])
+                    first, second = etree.fromstring(read_docs(dst)[0]['notes.html'].encode()).findall('.//{*}aside')
+                    self.assertEqual(footnotes.text_of(first), '1 First.')
+                    self.assertEqual(footnotes.text_of(first.getnext()), label)
+
+    def test_dedicated_note_file_keeps_a_bold_line_and_a_part_label_inside(self):
+        from lxml import etree
+        for line in ('<p><b>Smith, A History, 1999</b></p>', '<p>Part Two</p>'):
+            with self.subTest(line=line):
+                docs = [('text.html', '<p>Here <a id="r" href="footnote1.html#n">1</a>.</p>'),
+                        ('footnote1.html', '<p id="n"><a href="text.html#r">1</a> First.</p>%s<p>Final.</p>' % line)]
+                _, _, dst = self.fix(docs)
+                aside, = etree.fromstring(read_docs(dst)[0]['footnote1.html'].encode()).findall('.//{*}aside')
+                self.assertEqual(len([p for p in aside if isinstance(p.tag, str)]), 3)
+
+    def test_split_endnotes_file_keeps_its_chapter_labels_outside(self):
+        from lxml import etree
+        docs = [('text.html', '<p>Here <a id="r" href="endnotes_split_002.html#n">1</a>.</p>'),
+                ('endnotes_split_002.html', '<p id="n"><a href="text.html#r">1</a> First.</p>'
+                                            '<p>Chapter 3</p><p>2 Another note.</p>')]
+        pairs, _, dst = self.fix(docs)
+        if pairs:
+            out = read_docs(dst)[0]['endnotes_split_002.html']
+            aside, = etree.fromstring(out.encode()).findall('.//{*}aside')
+            self.assertNotIn('Chapter 3', footnotes.text_of(aside))
+
+    def test_image_before_a_printed_number_is_kept_once(self):
+        docs = [('text.html', '<p>Book <a id="r" role="doc-noteref" href="n.html#n">1</a>.</p>'),
+                ('n.html', '<aside role="doc-footnote" id="n"><p><img src="d.png" alt=""/><a id="label">1</a> '
+                           'First note.</p></aside>')]
+        _, _, dst = self.fix(docs)  # check_invariants runs the second pass
+        out = read_docs(dst)[0]['n.html']
+        self.assertEqual(out.count('href="text.html#r"'), 1)
+        from lxml import etree
+        aside, = etree.fromstring(out.encode()).findall('.//{*}aside')
+        self.assertEqual(footnotes.text_of(aside), '1 First note.')
+
+    def test_wrapped_or_unicode_note_numbers_start_a_new_note(self):
+        from lxml import etree
+        for second in ('<span class="num"><sup>2</sup></span>Second note.', '<b><sup>2</sup></b>Second note.',
+                       '<a id="x2"></a><sup>2</sup>Second note.', '\u00b2 Second note.', '\u00b2Second note.',
+                       '<a id="x2"><sup>2</sup></a>Second note.', '<a name="x2"><sup>2</sup></a>Second note.',
+                       '<span class="x"></span><sup>2</sup>Second note.', '<span class="sup">2</span>Second note.'):
+            with self.subTest(second=second):
+                docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">1</a>.</p>'),
+                        ('notes.html', '<h1>Notes</h1><p class="footnote" id="n"><a href="text.html#r">1</a> First.</p>'
+                                       '<p class="footnote">%s</p>' % second)]
+                _, _, dst = self.fix(docs)
+                aside, = etree.fromstring(read_docs(dst)[0]['notes.html'].encode()).findall('.//{*}aside')
+                self.assertEqual(footnotes.text_of(aside), '1 First.')
+
+    def test_id_on_the_number_inside_the_backlink_is_retargeted(self):
+        for note in ('<aside role="doc-footnote" id="fn"><p><sup id="label">1</sup> Note text.</p></aside>',
+                     '<p><a href="text.html#r"><sup id="label">1</sup></a> Note text.</p>'):
+            with self.subTest(note=note):
+                docs = [('text.html', '<p>Book <a id="r" role="doc-noteref" href="n.html#label">1</a>.</p>'),
+                        ('n.html', note)]
+                _, _, dst = self.fix(docs)
+                self.assertNotIn('href="n.html#label"', read_docs(dst)[0]['text.html'])
+
+    def test_text_after_a_comment_is_not_skipped_by_the_opening_label(self):
+        docs = [('text.html', '<p>Book <a id="r" role="doc-noteref" href="n.html#n">1</a>.</p>'),
+                ('n.html', '<aside role="doc-footnote" id="n"><p><!--page-->First paragraph. <a id="label">1</a> '
+                           'Last.</p></aside>')]
+        _, _, dst = self.fix(docs)  # check_invariants runs the second pass
+        self.assertEqual(read_docs(dst)[0]['n.html'].count('href="text.html#r"'), 1)
+
+    def test_image_only_citation_is_stable_on_a_second_pass(self):
+        docs = [('text.html', '<p>Book <a id="r" role="doc-noteref" href="n.html#n"><img src="dagger.png" alt="*"/></a>.</p>'),
+                ('n.html', '<aside role="doc-footnote" id="n"><p><a href="text.html#r"></a> Explanatory text.</p></aside>')]
+        self.fix(docs)  # check_invariants fails if the second pass reports a change
+
+    def test_comment_after_a_quoted_backlink_does_not_abort_the_book(self):
+        docs = [('text.html', '<p>Read the <a id="r" href="notes.html#label">silver bell rang</a> aloud.</p>'),
+                ('notes.html', '<section %s epub:type="backmatter"><p class="note"><span>14</span> '
+                               '<a id="label"></a><a href="text.html#r">silver bell rang</a> on Tuesday.<!--page--></p>'
+                               '</section>' % EP)]
+        pairs, _, _ = self.fix(docs)
+        self.assertEqual(pairs, 1)
+
+    def test_image_block_before_the_printed_number_keeps_one_backlink(self):
+        docs = [('text.html', '<p>Book <a id="r" href="n.html#n"><sup>1</sup></a> text.</p>'),
+                ('n.html', '<div class="footnote" id="n"><p><img src="o.png"/></p><p><img src="d.png"/>'
+                           '<a id="label">1</a> First note. <a href="text.html#r">Back</a></p></div>')]
+        _, _, dst = self.fix(docs)  # check_invariants runs the second pass
+        self.assertEqual(read_docs(dst)[0]['n.html'].count('href="text.html#r"'), 1)
+
+    def test_symbol_labels_of_several_characters_start_a_new_note(self):
+        from lxml import etree
+        docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">*</a>.</p>'),
+                ('notes.html', '<h1>Notes</h1><p class="footnote" id="n"><a href="text.html#r">*</a> First note.</p>'
+                               '<p class="footnote">** Second note.</p>')]
+        _, _, dst = self.fix(docs)
+        aside, = etree.fromstring(read_docs(dst)[0]['notes.html'].encode()).findall('.//{*}aside')
+        self.assertEqual(footnotes.text_of(aside), '* First note.')
+
+    def test_named_contents_destination_ends_the_note(self):
+        from lxml import etree
+        docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">1</a>.</p>'),
+                ('notes.html', '<h1>Notes</h1><p class="footnote" id="n"><a href="text.html#r">1</a> First.</p>'
+                               '<p class="footnote"><a name="appendix"></a>Supplementary material.</p>')]
+        _, _, dst = self.fix(docs, [('Text', 'text.html'), ('Appendix', 'notes.html#appendix')])
+        aside, = etree.fromstring(read_docs(dst)[0]['notes.html'].encode()).findall('.//{*}aside')
+        self.assertEqual(footnotes.text_of(aside), '1 First.')
+
+    def test_empty_hyperlink_before_the_printed_number_keeps_one_backlink(self):
+        docs = [('text.html', '<p>Book <a id="r" href="n.html#n"><sup>1</sup></a> text.</p>'),
+                ('n.html', '<div class="footnote" id="n"><p><a href="text.html"></a><a id="lab">1</a> First note. '
+                           '<a href="text.html#r">Back</a></p></div>')]
+        _, _, dst = self.fix(docs)  # check_invariants runs the second pass
+        self.assertEqual(read_docs(dst)[0]['n.html'].count('href="text.html#r"'), 1)
+        for note in ('<aside role="doc-footnote" id="n"><h3><a href="text.html"></a></h3><p><a id="lab">1</a> '
+                     'First note. <a href="text.html#r">Back</a></p></aside>',
+                     '<div class="footnote" id="n"><p><a href="text.html"><span></span></a><a id="lab">1</a> '
+                     'First note. <a href="text.html#r">Back</a></p></div>'):
+            with self.subTest(note=note):
+                _, _, dst = self.fix([docs[0], ('n.html', note)])
+                out = read_docs(dst)[0]['n.html']
+                self.assertEqual(out.count('href="text.html#r"'), 1)
+                self.assertNotRegex(out, r'<h3>[^<]*<a[^>]*href="text.html#r"')
+
+    def test_standalone_heading_with_the_id_on_its_number(self):
+        docs = [('text.html', '<p>Book<a href="note.html#n" id="r">1</a>.</p>'),
+                ('note.html', '<h2 class="footnote"><sup><a id="n" href="text.html#r">1</a></sup> A blue shell.</h2>')]
+        pairs, _, _ = self.fix(docs)
+        self.assertEqual(pairs, 1)
+
+    def test_every_marker_form_starts_a_new_note(self):
+        from lxml import etree
+        for cited, second in [('a', '<sup>b</sup>Second note.'), ('a', '<sup>b</sup> Second note.'),
+                              ('a', '<sup>[b]</sup> Second note.'), ('[1].', '[2]. Second note.'),
+                              ('i.', 'ii. Second note.'), ('*', '<a id="x2">\u2020</a>Second note.'),
+                              ('*', '<a name="x2">**</a>Second note.'), ('1', '(2) Second note.'),
+                              ('a', '<sup><i>b</i></sup>Second note.'), ('a', '<sup><span class="x">b</span></sup> Second note.'),
+                              ('1', '2.<br/>Second note.'), ('<sup>A</sup>', '<sup>B</sup>Second note.'),
+                              ('<sup>I</sup>', '<sup>II</sup>Second note.'), ('1', '* Second note.'),
+                              ('1', '<sup>*</sup> Second note.'), ('<sup>1:</sup>', '2: Second note.'),
+                              ('[\u2020]', '[\u2021] Second note.'), ('1', '<sup><a id="x2"></a>2</sup>Second note.'),
+                              ('1', '<span class="num"><a id="x2"></a>2</span>Second note.')]:
+            with self.subTest(second=second):
+                docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">%s</a>.</p>' % cited),
+                        ('notes.html', '<h1>Notes</h1><p class="footnote" id="n"><a href="text.html#r">%s</a> '
+                                       'First.</p><p class="footnote">%s</p>' % (cited, second))]
+                _, _, dst = self.fix(docs)
+                aside, = etree.fromstring(read_docs(dst)[0]['notes.html'].encode()).findall('.//{*}aside')
+                self.assertNotIn('Second', footnotes.text_of(aside))
+
+    def test_words_that_look_like_labels_continue_the_note(self):
+        from lxml import etree
+        for prose in ('<i>a</i> new edition followed.', '<i>civil</i> wars ended.', 'a new edition followed.'):
+            with self.subTest(prose=prose):
+                docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">1</a>.</p>'),
+                        ('notes.html', '<h1>Notes</h1><p class="footnote" id="n"><a href="text.html#r">1</a> First.</p>'
+                                       '<p class="footnote">%s</p>' % prose)]
+                _, _, dst = self.fix(docs)
+                aside, = etree.fromstring(read_docs(dst)[0]['notes.html'].encode()).findall('.//{*}aside')
+                self.assertEqual(len([p for p in aside if isinstance(p.tag, str)]), 2)
+
+    def test_declared_container_around_a_standalone_heading_wins(self):
+        docs = [('text.html', '<p>A <a id="r1" role="doc-noteref" href="note1.html#whole">1</a> and '
+                              '<a id="r" href="note1.html#n">1</a>.</p>'),
+                ('note1.html', '<section role="doc-footnote" id="whole"><h2 class="footnote">'
+                               '<a id="n" href="text.html#r">1</a> A blue shell.</h2></section>')]
+        self.fix(docs)  # used to raise KeyError and abort the book
+
+    def test_lettered_sub_points_stay_in_a_numbered_note(self):
+        from lxml import etree
+        for point in ('(a) that the owner pays.', 'a. that the owner pays.', 'ii. that the owner pays.'):
+            with self.subTest(point=point):
+                docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">1</a>.</p>'),
+                        ('notes.html', '<p class="footnote" id="n"><a href="text.html#r">1</a> The statute provides:</p>'
+                                       '<p class="footnote">%s</p><p class="footnote">More of note 1.</p>' % point)]
+                _, _, dst = self.fix(docs)
+                aside, = etree.fromstring(read_docs(dst)[0]['notes.html'].encode()).findall('.//{*}aside')
+                self.assertEqual(len([p for p in aside if isinstance(p.tag, str)]), 3)
+
+    def test_another_notes_letter_label_does_not_cut_a_numbered_note(self):
+        from lxml import etree
+        docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">1</a> and <a id="s" href="notes.html#e">a</a>.</p>'),
+                ('notes.html', '<p class="footnote" id="n"><a href="text.html#r">1</a> The statute provides:</p>'
+                               '<p class="footnote">(a) that the owner pays.</p><p class="footnote">More of note one.</p>'
+                               '<p class="note" id="e"><a href="text.html#s">a</a> Editor\'s note.</p>')]
+        _, _, dst = self.fix(docs)
+        first = etree.fromstring(read_docs(dst)[0]['notes.html'].encode()).findall('.//{*}aside')[0]
+        self.assertEqual(len([p for p in first if isinstance(p.tag, str)]), 3)
+
+    def test_verse_times_and_decimals_continue_a_numbered_note(self):
+        from lxml import etree
+        for prose in ('3:16 is the verse quoted.', '12:30 was the hour.', '1.5 metres high.'):
+            with self.subTest(prose=prose):
+                docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">1</a>.</p>'),
+                        ('notes.html', '<h1>Notes</h1><p class="footnote" id="n"><a href="text.html#r">1</a> First.</p>'
+                                       '<p class="footnote">%s</p>' % prose)]
+                _, _, dst = self.fix(docs)
+                aside, = etree.fromstring(read_docs(dst)[0]['notes.html'].encode()).findall('.//{*}aside')
+                self.assertEqual(len([p for p in aside if isinstance(p.tag, str)]), 2)
+
+    def test_colon_label_and_repeated_citations_are_retargeted_together(self):
+        docs = [('text.html', '<p>A <a id="r" href="n.html#n"><sup>1:</sup></a>.</p>'),
+                ('n.html', '<p><a id="n" href="text.html#r">1:</a> The note itself.</p>')]
+        _, _, dst = self.fix(docs)
+        self.assertNotIn('href="n.html#n"', read_docs(dst)[0]['text.html'])
+        docs = [('text.html', '<p>Book <a id="r" href="n.html#label">\u2020</a> and <a href="n.html#label">\u2020</a>.</p>'),
+                ('n.html', '<p><a id="label" href="text.html#r">*</a> Actual note.</p>')]
+        _, _, dst = self.fix(docs)
+        self.assertEqual(read_docs(dst)[0]['text.html'].count('href="n.html#label-whole-note"'), 2)
+
+    def test_punctuated_printed_number_after_an_empty_backlink_is_linked(self):
+        docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">1</a>.</p>'),
+                ('notes.html', '<p class="footnote" id="n"><a href="text.html#r"></a>1. First.</p>'
+                               '<p class="footnote-cont">More. <a href="text.html#r">Back</a></p>')]
+        _, _, dst = self.fix(docs)
+        self.assertRegex(read_docs(dst)[0]['notes.html'], r'<a href="text.html#r">1\.</a>')
+
+    def test_all_invisible_opening_links_move_behind_the_number(self):
+        docs = [('text.html', '<p>Book <a id="r" href="n.html#n"><sup>1</sup></a> text.</p>'),
+                ('n.html', '<div class="footnote" id="n"><p><a id="x" href="text.html"></a><a href="text.html"></a>'
+                           '<a id="lab">1</a> See <i>Title</i>, p. 4. <a href="text.html#r">Back</a></p></div>')]
+        _, _, dst = self.fix(docs)  # check_invariants runs the second pass
+        out = read_docs(dst)[0]['n.html']
+        self.assertEqual(out.count('href="text.html#r"'), 1)
+        self.assertRegex(out, r'1</a>(?:<a[^>]*href="text.html"></a>){2} See <i>Title</i>')
+
+    def test_unstyled_prose_between_two_note_paragraphs(self):
+        from lxml import etree
+        docs = [TWO_WAY[0], ('notes.html', '<p id="n1"><a href="text.html#r1">1</a> First.</p>'
+                              '<p>Further details.</p><p id="n2"><a href="text.html#r2">2</a> Second.</p>'
+                              '<p>Outside both notes.</p>')]
+        _, _, dst = self.fix(docs)
+        first, second = etree.fromstring(read_docs(dst)[0]['notes.html'].encode()).findall('.//{*}aside')
+        self.assertEqual(footnotes.text_of(first[-1]), 'Further details.')
+        self.assertEqual(footnotes.text_of(second.getnext()), 'Outside both notes.')
+
+    def test_note_length_limit_covers_all_continuations(self):
+        from lxml import etree
+        first = '<p class="footnote" id="n1">Start. <a href="text.html#r1">Back</a></p>'
+        rest = '<p class="footnote-cont">More.</p><p class="footnote-cont">%s</p>'
+        for total in (6000, 6001):
+            with self.subTest(total=total):
+                fill = 'x' * (total - len('Start. Back') - len('More.'))
+                docs = [TWO_WAY[0], ('notes.html', first + rest % fill +
+                                     '<p id="n2">Short. <a href="text.html#r2">Back</a></p>')]
+                src = self.path('length.epub')
+                make_epub(src, docs)
+                for version in ('2', '3'):
+                    with self.subTest(version=version), tempfile.TemporaryDirectory() as work:
+                        expected = 2 if total == 6000 else 1
+                        stats = footnotes.survey(footnotes.open_book(src, work), epub_version=version)
+                        self.assertEqual(stats['todo'], expected)
+                        dst = self.path('length-' + version + '.epub')
+                        self.assertEqual(footnotes.fix_file(src, dst, epub_version=version), (expected, expected))
+                        root = etree.fromstring(read_docs(dst)[0]['notes.html'].encode())
+                        note, = root.xpath('//*[@id="n1"]')
+                        if total > 6000:
+                            self.assertEqual(footnotes.local(note), 'p')
+                            self.assertEqual(footnotes.text_of(note), 'Start. Back')
+                            self.assertEqual(footnotes.text_of(note.getnext()), 'More.')
+                        elif version == '3':
+                            self.assertEqual(footnotes.text_of(note[-1]), fill)
+
+    def test_grouped_whole_file_note_owns_the_fragment(self):
+        from lxml import etree
+        for attr, fragment in [(' id="n16"', 'n16'), ('', 'note-r16')]:
+            with self.subTest(fragment=fragment):
+                docs = [('text.html', '<p>Body<a id="r16" href="footnote16.html"><sup>16</sup></a>.</p>'),
+                        ('footnote16.html', '<div><p%s role="doc-footnote"><a href="text.html#r16">16</a> First.</p>'
+                                            '<p>Second paragraph.</p></div>' % attr)]
+                _, _, dst = self.fix(docs)
+                out = read_docs(dst)[0]
+                aside, = etree.fromstring(out['footnote16.html'].encode()).xpath('//*[@id=$id]', id=fragment)
+                self.assertEqual(footnotes.local(aside), 'aside')
+                self.assertEqual(footnotes.text_of(aside[-1]), 'Second paragraph.')
+                self.assertIn('href="footnote16.html#%s"' % fragment, out['text.html'])
+
+    def test_file_note_may_also_contain_a_citation_with_a_return_id(self):
+        docs = [('text.html', '<p>Book <span class="footnoteref"><a id="r" href="footnote1.html">1</a></span>.</p>'),
+                ('footnote1.html', '<div><p class="footnote"><a href="text.html#r">1</a> First note has '
+                                   '<span class="footnoteref"><a id="sub" href="footnote2.html">2</a></span>.</p></div>'),
+                ('footnote2.html', '<div><div><p class="footnote"><a href="footnote1.html#sub">2</a> Inner note.</p></div></div>')]
+        pairs, _, dst = self.fix(docs)
+        self.assertEqual(pairs, 2)
+        out = read_docs(dst)[0]
+        self.assertEqual(count(NOTEREF, out), 2)
+        self.assertIn('href="footnote1.html#sub"', out['footnote2.html'])
+
+    def test_empty_backlink_uses_the_printed_symbol_that_follows(self):
+        docs = [('text.html', '<p>Book <a id="r" href="n.html#n">*</a>.</p>'),
+                ('n.html', '<p id="n" class="footnote"><span><a href="text.html#r"> </a>* First note.</span></p>')]
+        _, _, dst = self.fix(docs)
+        out = read_docs(dst)[0]
+        self.assertIn('href="text.html#r">*</a> First note.', out['n.html'])
+
+    def test_typed_reference_to_body_preserves_ordinary_body_link(self):
+        docs = [('text.html', '<p>Here <a role="doc-noteref" id="r" href="n.html#page">*</a>. '
+                              '<a href="n.html#page">Whole page</a>.</p>'),
+                ('n.html', '<div role="doc-footnote"><p><a href="text.html#r">*</a> Separate note.</p></div>')]
+        src, dst = self.path('in.epub'), self.path('out.epub')
+        make_epub(src, docs)
+        # The target body carries an id, as in converted Kindle books.
+        from calibre.ebooks.oeb.polish.container import get_container
+        book = get_container(src)
+        book.parsed('n.html').xpath('//*[local-name()="body"]')[0].set('id','page')
+        book.dirty('n.html')
+        book.commit()
+        self.assertEqual(footnotes.fix_file(src, dst, epub_version='3'), (1, 1))
+        out = read_docs(dst)[0]
+        self.assertIn('n.html#page-note', out['text.html'])
+        self.assertIn('href="n.html#page">Whole page', out['text.html'])
+        self.assertEqual(footnotes.fix_file(dst, self.path('again.epub'), epub_version='3'), (0, 0))
+
+    def test_one_way_styled_dagger_and_reciprocal_new_symbols(self):
+        docs = [('text.html', '<p>One <a href="#n">†</a>, two <a id="r" href="#m">¶</a>, three <a id="s" href="#o">#</a>.</p>'
+                              '<p class="note"><a id="n">†</a> Author note.</p><p id="m"><a href="#r">¶</a> Second.</p>'
+                              '<p id="o"><a href="#s">#</a> Third.</p><p>See <a href="#ordinary">†</a></p>'
+                              '<p id="ordinary">† Plain paragraph.</p>')]
+        pairs, _, dst = self.fix(docs)
+        self.assertEqual(pairs, 3)
+        doc = read_docs(dst)[0]['text.html']
+        self.assertEqual(len(re.findall(NOTEREF, doc)), 3)
+        self.assertIn('<p id="ordinary">',doc)
+
+    def test_quoted_phrase_endnote_preserves_the_printed_locator(self):
+        docs = [('text.html', '<p>Read the <a id="r" href="notes.html#label">silver bell rang</a> aloud. '
+                              'Visit <a id="s" href="chapter.html#other">the next chapter</a>.</p>'),
+                ('notes.html','<section %s epub:type="backmatter"><p class="note"><span>14</span> '
+                              '<a id="label"></a><a href="text.html#r"><i>silver bell rang</i></a> '
+                              'Published on Tuesday.</p></section>' % EP),
+                ('chapter.html','<p class="note">3 <a id="other"></a><a href="text.html#s">the next chapter</a> Body text.</p>')]
+        pairs, _, dst = self.fix(docs)
+        self.assertEqual(pairs, 1)
+        out = read_docs(dst)[0]
+        self.assertEqual(out['notes.html'].count('silver bell rang'), 1)
+        self.assertIn('<span>14</span>',out['notes.html'])
+        self.assertIn('href="text.html#r"',out['notes.html'])
+        self.assertNotIn('<aside',out['chapter.html'])
+
+    def test_grouped_phrase_endnote_keeps_its_quoted_backlink(self):
+        from lxml import etree
+        docs = [('text.html', '<p>The <a id="r" href="notes.html#label">silver bell rang</a>.</p>'),
+                ('notes.html', '<section %s epub:type="endnotes"><p class="note"><span>14</span> '
+                               '<a id="label"></a><a href="text.html#r"><i>silver bell rang</i></a> on Tuesday.</p>'
+                               '<p class="note">Further details.</p></section>' % EP)]
+        _, _, dst = self.fix(docs)
+        out = read_docs(dst)[0]
+        aside, = etree.fromstring(out['notes.html'].encode()).findall('.//{*}aside')
+        self.assertEqual([footnotes.text_of(p) for p in aside], ['14 silver bell rang on Tuesday.', 'Further details.'])
+        back, = aside.findall('.//{*}a[@href]')
+        self.assertEqual((back.get('href'), footnotes.text_of(back)), ('text.html#r', 'silver bell rang'))
+        self.assertIn('href="notes.html#%s"' % aside.get('id'), out['text.html'])
+
+    def test_direct_note_link_accepts_named_and_bracketed_backlinks(self):
+        from lxml import etree
+        for opener in ('<a name="n" href="text.html#r">1</a>',
+                       '[<a id="n" href="text.html#r">1</a>]'):
+            with self.subTest(opener=opener):
+                docs = [('text.html', '<p>Book <a id="r" href="n.html#n">1</a>. '
+                                      '<a href="n.html#n">Printed number</a>.</p>'),
+                        ('n.html', '<p>%s First note.</p>' % opener)]
+                _, _, dst = self.fix(docs)
+                out = read_docs(dst)[0]
+                aside, = etree.fromstring(out['n.html'].encode()).findall('.//{*}aside')
+                self.assertIn('href="n.html#%s"' % aside.get('id'), out['text.html'])
+                self.assertIn('href="n.html#n">Printed number', out['text.html'])
+                back, = aside.findall('.//{*}a[@href]')
+                self.assertIn('n', footnotes.targets_of(back))
+                self.assertEqual(back.get('href'), 'text.html#r')
+
+    def test_note_label_inside_a_span_with_prose_appears_once(self):
+        docs = [('text.html','<p>Text <a role="doc-noteref" id="r" href="n.html#f">1</a>.</p>'),
+                ('n.html','<p role="doc-endnote" id="f"><span class="endnote">[1] The rest of the note.</span></p>')]
+        _, _, dst = self.fix(docs)
+        doc = read_docs(dst)[0]['n.html']
+        self.assertIn('<span class="endnote"><a href="text.html#r">[1]</a> The rest', doc)
+
+    def test_existing_superscript_number_is_linked_once(self):
+        from lxml import etree
+        _, docs = self.one_note('<p id="n1"><sup>1</sup> First note. <a href="text.html#r1">Back</a></p>')
+        aside, = etree.fromstring(docs['notes.html'].encode()).findall('.//{*}aside')
+        self.assertEqual(footnotes.text_of(aside), '1 First note.')
+        self.assertEqual(aside.find('.//{*}a/{*}sup').text, '1')
+
+
     def test_two_way_links_become_noteref_and_aside(self):
         pairs, notes, dst = self.fix(TWO_WAY)
         self.assertEqual((pairs, notes), (2, 2))
@@ -162,6 +809,22 @@ class Footnotes(unittest.TestCase):
                 self.assertIn('First note.', docs['notes.html'])
                 if extra:
                     self.assertIn('Subtitle', docs['notes.html'])
+
+    def test_titled_appendix_with_numbered_backlink_stays_a_chapter(self):
+        ref = '<p>See <a id="r" href="appendix.html#A" title="Appendix"><sup>1</sup></a>.</p>'
+        for opening in ('<h2><a href="text.html#r">1</a> Appendix</h2>',
+                        '<p><a href="text.html#r">Contents</a></p><h2>Appendix</h2>',
+                        '<p><a href="text.html#r">1</a></p><h1>Appendix</h1>',
+                        '<p><a href="text.html#r">1</a></p><h2>Appendix</h2>',
+                        '<p><a href="text.html#r">1</a></p><h5>Appendix</h5>',
+                        '<p><a href="text.html#r">1<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/></a></p>'
+                        '<h2>Appendix</h2>',
+                        '<div><a href="text.html#r">1</a></div><h2>Appendix</h2>',
+                        '<section><a href="text.html#r">1</a></section><h2>Appendix</h2>',
+                        '<blockquote><a href="text.html#r">1</a></blockquote><h2>Appendix</h2>'):
+            with self.subTest(opening=opening):
+                docs = [('text.html', ref), ('appendix.html', '<div id="A">%s<p>Chapter text.</p></div>' % opening)]
+                self.assertEqual(self.fix(docs, [('Appendix', 'appendix.html#A')])[:2], (0, 0))
 
     def test_second_citation_after_epub2_reshape(self):
         src, middle, dst = (self.path(n) for n in ('in.epub', 'v2.epub', 'v3.epub'))

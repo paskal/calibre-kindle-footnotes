@@ -607,6 +607,247 @@ class Footnotes(unittest.TestCase):
         _, _, dst = self.fix(docs)
         self.assertEqual(read_docs(dst)[0]['text.html'].count('href="n.html#label-whole-note"'), 2)
 
+    def test_repeated_colon_or_capital_citations_are_all_marked(self):
+        for label in ('1:', 'A'):
+            with self.subTest(label=label):
+                docs = [('text.html', '<p>A <a id="r" href="n.html#n"><sup>%s</sup></a> and again '
+                                      '<a href="n.html#n"><sup>%s</sup></a>.</p>' % (label, label)),
+                        ('n.html', '<p><a id="n" href="text.html#r">%s</a> The note itself.</p>' % label)]
+                _, _, dst = self.fix(docs)
+                out = read_docs(dst)[0]['text.html']
+                self.assertEqual(count(NOTEREF, {'t': out}), 2)
+                self.assertNotIn('href="n.html#n"', out)
+
+    def test_image_only_note_is_the_citation_target(self):
+        docs = [('text.html', '<p>A clef <a id="r" href="n.html#n"><sup>1</sup></a>.</p>'),
+                ('n.html', '<p><a id="n" href="text.html#r">1</a> <img src="clef.png" alt="Treble clef"/></p>')]
+        _, _, dst = self.fix(docs)
+        out = read_docs(dst)[0]
+        self.assertNotIn('href="n.html#n"', out['text.html'])
+        target = re.search(r'href="n.html#([^"]+)"', out['text.html']).group(1)
+        self.assertRegex(out['n.html'], r'<aside[^>]*id="%s"' % re.escape(target))
+
+    def test_printed_number_in_its_own_element_moves_into_an_empty_backlink(self):
+        for number in ('<sup>1</sup>', '<span>1.</span>'):
+            for shape in ('<p class="footnote" id="n"><a href="text.html#r"></a>%s First.</p>'
+                          '<p class="footnote-cont">More. <a href="text.html#r">Back</a></p>',
+                          '<p class="footnote" id="n"><a href="text.html#r"></a>%s First. <a href="text.html#r">Back</a></p>',
+                          '<div class="footnote" id="n"><p><a href="text.html#r"></a>%s First. '
+                          '<a href="text.html#r">Back</a></p></div>'):
+                with self.subTest(number=number, shape=shape):
+                    docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">1</a>.</p>'),
+                            ('notes.html', shape % number)]
+                    _, _, dst = self.fix(docs)
+                    out = read_docs(dst)[0]['notes.html']
+                    self.assertIn('<a href="text.html#r">%s</a>' % number, out)
+                    self.assertEqual(out.count('href="text.html#r"'), 1)
+
+    def test_number_moved_into_the_backlink_is_not_note_text(self):
+        for note in ('<a id="n" href="text.html#r"></a><sup>1</sup>', '<a id="n" href="text.html#r"></a>1'):
+            with self.subTest(note=note):
+                docs = [('text.html', '<p>Here <a id="r" href="notes.html#n"><sup>1</sup></a>.</p>'),
+                        ('notes.html', '<p class="footnote">%s</p>' % note)]
+                _, _, dst = self.fix(docs)
+                self.assertIn('href="notes.html#n"', read_docs(dst)[0]['text.html'])
+
+    def test_note_with_its_id_on_an_empty_backlink_is_the_citation_target(self):
+        for number in ('<sup>1</sup>', '<span>1.</span>', '1'):
+            with self.subTest(number=number):
+                docs = [('text.html', '<p>Here <a id="r" href="notes.html#n"><sup>1</sup></a>.</p>'),
+                        ('notes.html', '<p class="footnote"><a id="n" href="text.html#r"></a>%s The note words.</p>' % number)]
+                _, _, dst = self.fix(docs)
+                self.assertIn('href="notes.html#n-whole-note"', read_docs(dst)[0]['text.html'])
+                self.assertRegex(read_docs(dst)[0]['notes.html'], r'<aside[^>]*id="n-whole-note"')
+
+    def test_a_formatted_decimal_is_not_taken_for_the_number(self):
+        docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">15</a>.</p>'),
+                ('notes.html', '<p class="footnote" id="n"><a href="text.html#r"></a><b>1.5</b> metres high.</p>')]
+        _, _, dst = self.fix(docs)
+        self.assertNotRegex(read_docs(dst)[0]['notes.html'], r'<a href="text.html#r"><b>1\.5</b></a>')
+
+    def test_whitespace_before_a_moved_number_is_kept(self):
+        docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">1</a>.</p>'),
+                ('notes.html', '<p class="footnote" id="n" style="white-space:pre-wrap">'
+                               '<a href="text.html#r"></a>    <sup>1</sup> Verse.</p>')]
+        _, _, dst = self.fix(docs)
+        self.assertIn('>    <a href="text.html#r"><sup>1</sup></a> Verse.', read_docs(dst)[0]['notes.html'])
+
+    def test_back_arrow_icon_is_not_note_content(self):
+        for note in ('<a id="n" href="text.html#r">1</a> <a href="text.html#r"><img src="arrow.png" alt=""/></a>',
+                     '<a id="n" href="text.html#r"></a><sup>1</sup> <a href="text.html#r"><img src="arrow.png" alt="back"/></a>'):
+            with self.subTest(note=note):
+                docs = [('text.html', '<p>Here <a id="r" href="notes.html#n"><sup>1</sup></a>.</p>'),
+                        ('notes.html', '<p class="footnote">%s</p>' % note)]
+                _, _, dst = self.fix(docs)
+                self.assertIn('href="notes.html#n"', read_docs(dst)[0]['text.html'])
+
+    def test_number_stays_out_of_a_hidden_backlink(self):
+        docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">1</a>.</p>'),
+                ('notes.html', '<p class="footnote" id="n"><a href="text.html#r" hidden="hidden"></a><sup>1</sup> Note text.</p>')]
+        _, _, dst = self.fix(docs)
+        self.assertNotRegex(read_docs(dst)[0]['notes.html'], r'hidden="hidden"[^>]*><sup>1</sup>')
+
+    def test_bracketed_colon_number_moves_into_the_backlink(self):
+        docs = [('text.html', '<p>Here <a id="r" href="notes.html#n"><sup>[1]:</sup></a>.</p>'),
+                ('notes.html', '<p class="footnote" id="n"><a href="text.html#r"></a><sup>[1]:</sup> Note text.</p>')]
+        _, _, dst = self.fix(docs)
+        self.assertIn('<a href="text.html#r"><sup>[1]:</sup></a>', read_docs(dst)[0]['notes.html'])
+
+    def test_decimal_label_moves_into_the_backlink(self):
+        docs = [('text.html', '<p>Here <a id="r" href="notes.html#n"><sup>2.1</sup></a>.</p>'),
+                ('notes.html', '<p class="footnote" id="n"><a href="text.html#r"></a><sup>2.1</sup> Note text.</p>')]
+        _, _, dst = self.fix(docs)
+        self.assertIn('<a href="text.html#r"><sup>2.1</sup></a>', read_docs(dst)[0]['notes.html'])
+
+    def test_a_moved_number_is_treated_like_a_number_already_in_the_link(self):
+        for back in ('<a href="text.html#r">Back</a>', '<a href="text.html#r">Ibid., p. 12.</a>',
+                     '<a href="text.html#r"><img src="arrow.png" alt=""/></a>'):
+            outs = []
+            for label in ('<a id="n" href="text.html#r"></a><sup>1</sup>', '<a id="n" href="text.html#r"><sup>1</sup></a>'):
+                with self.subTest(back=back, label=label):
+                    docs = [('text.html', '<p>Here <a id="r" href="notes.html#n"><sup>1</sup></a>.</p>'),
+                            ('notes.html', '<p class="footnote">%s %s</p>' % (label, back))]
+                    _, _, dst = self.fix(docs)
+                    outs.append(re.search(r'href="(notes.html#[^"]+)"', read_docs(dst)[0]['text.html']).group(1))
+            self.assertEqual(outs[0], outs[1], back)
+            self.assertEqual(outs[0], 'notes.html#n' if 'img' in back else 'notes.html#n-whole-note', back)
+
+    def test_image_only_citation_returned_to_by_the_backlink(self):
+        for space in ('', ' '):
+            with self.subTest(space=space):
+                docs = [('text.html', '<p>One <a id="r1" href="n.html#n"><sup>1</sup></a> and '
+                                      '<a id="r2" href="n.html#n"><sup><img src="mark.png" alt="2"/></sup></a>.</p>'),
+                        ('n.html', '<p class="footnote" id="n"><a href="text.html#r2"></a>%s<sup>2</sup> Shared note. '
+                                   '<a href="text.html#r1">Back</a></p>' % space)]
+                self.fix(docs)  # used to raise TypeError
+
+    def test_note_text_inside_a_second_backlink_is_note_content(self):
+        docs = [('text.html', '<p>Here <a id="r" href="notes.html#n"><sup>1</sup></a>.</p>'),
+                ('notes.html', '<p class="footnote"><a id="n" href="text.html#r">1</a> '
+                               '<a href="text.html#r">Ibid., chapter four, page twelve.</a></p>')]
+        _, _, dst = self.fix(docs)
+        self.assertIn('href="notes.html#n-whole-note"', read_docs(dst)[0]['text.html'])
+
+    def test_number_of_the_citation_the_backlink_returns_to_is_linked(self):
+        docs = [('text.html', '<p>One <a id="c1" href="notes.html#n">1</a> and two <a id="c2" href="notes.html#n">2</a>.</p>'),
+                ('notes.html', '<p class="footnote" id="n"><a href="text.html#c2"></a><sup>2</sup> Shared note. '
+                               '<a href="text.html#c1">Back</a></p>')]
+        _, _, dst = self.fix(docs)
+        self.assertIn('<a href="text.html#c2"><sup>2</sup></a>', read_docs(dst)[0]['notes.html'])
+
+    def test_a_drop_cap_stays_in_its_word(self):
+        docs = [('text.html', '<p>Here <a id="r" href="notes.html#n"><sup>A</sup></a>.</p>'),
+                ('notes.html', '<p class="footnote" id="n"><a href="text.html#r"></a><span class="dropcap">A</span>'
+                               'lthough dates differ.</p>')]
+        pairs, _, dst = self.fix(docs)
+        self.assertEqual(pairs, 1)
+        self.assertNotIn('<span class="dropcap">A</span></a>', read_docs(dst)[0]['notes.html'])
+        docs[1] = ('notes.html', '<p class="footnote" id="n"><a href="text.html#r"></a><span class="dropcap">A</span>'
+                                 '<span>lthough</span> dates differ.</p>')
+        _, _, dst = self.fix(docs)
+        self.assertNotIn('<span class="dropcap">A</span></a>', read_docs(dst)[0]['notes.html'])
+
+    def test_image_only_first_citation_does_not_leave_work_for_a_second_run(self):
+        docs = [('text.html', '<p>One <a id="r1" href="n.html#n"><sup><img src="m.png" alt="1"/></sup></a> and '
+                              '<a id="r2" href="n.html#n"><sup>1</sup></a>.</p>'),
+                ('n.html', '<p class="footnote" id="n"><a href="text.html#r2"></a><sup>1</sup> Shared note. '
+                           '<a href="text.html#r1">Back</a></p>')]
+        _, _, dst = self.fix(docs)  # check_invariants: the second run changes nothing
+        self.assertIn('<a href="text.html#r2"><sup>1</sup></a>', read_docs(dst)[0]['n.html'])
+
+    def test_capital_or_roman_label_outside_the_link_keeps_a_short_note_link(self):
+        for label in ('A', 'iv', 'ii'):
+            outs = []
+            for shape in ('<a id="n" href="text.html#r"></a><sup>%s</sup>', '<a id="n" href="text.html#r"><sup>%s</sup></a>'):
+                with self.subTest(label=label, shape=shape):
+                    docs = [('text.html', '<p>Here <a id="r" href="notes.html#n"><sup>%s</sup></a>.</p>' % label),
+                            ('notes.html', '<p class="footnote">%s <a href="text.html#r">Ibid., p. 12.</a></p>' % (shape % label))]
+                    _, _, dst = self.fix(docs)
+                    out = read_docs(dst)[0]
+                    self.assertIn('Ibid., p. 12.', out['notes.html'])
+                    outs.append(re.search(r'href="(notes.html#[^"]+)"', out['text.html']).group(1))
+            self.assertEqual(outs[0], outs[1], label)
+
+    def test_number_after_an_opening_number_heading_is_linked_in_one_run(self):
+        for note in ('<div class="footnote" id="n"><h3>1</h3><p><a href="text.html#r"></a> 1 The note text here.</p></div>',
+                     '<div class="footnote" id="n"><h3>1</h3><p><a href="text.html#r"></a><sup>1</sup> The note text.</p></div>'):
+            with self.subTest(note=note):
+                docs = [('text.html', '<p>Here <a id="r" href="notes.html#n"><sup>1</sup></a>.</p>'), ('notes.html', note)]
+                _, _, dst = self.fix(docs)  # check_invariants: the second run changes nothing
+                self.assertRegex(read_docs(dst)[0]['notes.html'], r'<a href="text.html#r">(1|<sup>1</sup>)</a>')
+
+    def test_two_back_arrow_icons_are_not_note_content(self):
+        for cites in (('r1', 'r2'), ('r1', 'r1')):
+            with self.subTest(cites=cites):
+                docs = [('text.html', '<p>A <a id="r1" href="notes.html#n"><sup>1</sup></a> and '
+                                      '<a id="r2" href="notes.html#n"><sup>1</sup></a>.</p>'),
+                        ('notes.html', '<p class="footnote"><a id="n" href="text.html#r1">1</a> '
+                                       '<a href="text.html#%s"><img src="up.png" alt="Back"/></a> '
+                                       '<a href="text.html#%s"><img src="arrow.png" alt="Back"/></a></p>' % cites)]
+                _, _, dst = self.fix(docs)
+                self.assertNotIn('whole-note', read_docs(dst)[0]['text.html'])
+
+    def test_decimal_printed_label_keeps_its_full_stop(self):
+        for prose, linked in (('2.1 The note.', '2.1'), ('21 May was the date.', None)):
+            with self.subTest(prose=prose):
+                docs = [('text.html', '<p>Here <a id="r" href="notes.html#n"><sup>2.1</sup></a>.</p>'),
+                        ('notes.html', '<p class="footnote" id="n"><a href="text.html#r"></a>%s</p>' % prose)]
+                _, _, dst = self.fix(docs)
+                out = read_docs(dst)[0]['notes.html']
+                if linked:
+                    self.assertIn('<a href="text.html#r">2.1</a> The note.', out)
+                self.assertNotIn('<a href="text.html#r">21</a>', out)
+
+    def test_number_element_touching_other_text_stays_outside_the_backlink(self):
+        for note in ('<span>1</span><sup>st</sup> May was the date.',
+                     '<span>1</span><span style="vertical-align: super">st</span> May was the date.',
+                     '<sup>1</sup>\u2044<sub>2</sub> teaspoon per serving.', '<sup>1</sup>See the appendix.',
+                     '<span><sup>1</sup></span>See the appendix.'):
+            with self.subTest(note=note):
+                docs = [('text.html', '<p>Here <a id="r" href="notes.html#n"><sup>1</sup></a>.</p>'),
+                        ('notes.html', '<p class="footnote"><a id="n" href="text.html#r"></a>%s</p>' % note)]
+                _, _, dst = self.fix(docs)
+                self.assertIn('<a id="n" href="text.html#r"></a>', read_docs(dst)[0]['notes.html'])
+        docs = [('text.html', '<p>Here <a id="r" href="notes.html#n"><sup>A</sup></a>.</p>'),
+                ('notes.html', '')]
+        for wrapper in ('span', 'cite', 'mark'):
+            with self.subTest(wrapper=wrapper):
+                docs[1] = ('notes.html', '<p class="footnote"><%s><a id="n" href="text.html#r"></a><span>A</span></%s>'
+                                         'lthough dates differ.</p>' % (wrapper, wrapper))
+                _, _, dst = self.fix(docs)
+                self.assertIn('<a id="n" href="text.html#r"></a><span>A</span>', read_docs(dst)[0]['notes.html'])
+
+    def test_printed_label_without_the_citations_thin_space_is_linked(self):
+        docs = [('text.html', '<p>Here <a id="r" href="notes.html#n"><sup>1\u202f234</sup></a>.</p>'),
+                ('notes.html', '<p class="footnote"><a id="n" href="text.html#r"></a>1234 Printed note.</p>')]
+        _, _, dst = self.fix(docs)
+        self.assertIn('href="text.html#r">1234</a> Printed note.', read_docs(dst)[0]['notes.html'])
+
+    def test_shared_note_links_the_first_citations_printed_number(self):
+        docs = [('text.html', '<p>One <a id="r1" href="notes.html#n">1</a> and two <a id="r2" href="notes.html#n">2</a>.</p>'),
+                ('notes.html', '<p class="footnote" id="n"><a href="text.html#r2"></a>1 Shared note. '
+                               '<a href="text.html#r1">Back</a></p>')]
+        _, _, dst = self.fix(docs)
+        self.assertIn('<a href="text.html#r2">1</a> Shared note.', read_docs(dst)[0]['notes.html'])
+
+    def test_number_element_before_a_block_moves_into_the_backlink(self):
+        docs = [('text.html', '<p>Here <a id="r" href="notes.html#n"><sup>1</sup></a>.</p>'),
+                ('notes.html', '<div class="footnote"><a id="n" href="text.html#r"></a><sup>1</sup><p>The note text.</p></div>')]
+        _, _, dst = self.fix(docs)
+        self.assertRegex(read_docs(dst)[0]['notes.html'], r'href="text.html#r"[^>]*><sup>1</sup></a><p>')
+
+    def test_finished_label_before_a_formatted_word_is_linked(self):
+        for label in ('[1]', '1.', '1'):
+            with self.subTest(label=label):
+                docs = [('text.html', '<p>Here <a id="r" href="notes.html#n"><sup>1</sup></a>.</p>'),
+                        ('notes.html', '<p class="footnote"><a id="n" href="text.html#r"></a>%s<i>Ibid.</i> p. 4.</p>' % label)]
+                _, _, dst = self.fix(docs)
+                self.assertIn('href="text.html#r">%s</a><i>Ibid.</i>' % label, read_docs(dst)[0]['notes.html'])
+        docs = [('text.html', '<p>Here <a id="r" href="notes.html#n"><sup>1</sup></a>.</p>'),
+                ('notes.html', '<div class="footnote"><a id="n" href="text.html#r"></a>1<p>The note text.</p></div>')]
+        _, _, dst = self.fix(docs)
+        self.assertIn('href="text.html#r">1</a><p>', read_docs(dst)[0]['notes.html'])
+
     def test_punctuated_printed_number_after_an_empty_backlink_is_linked(self):
         docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">1</a>.</p>'),
                 ('notes.html', '<p class="footnote" id="n"><a href="text.html#r"></a>1. First.</p>'

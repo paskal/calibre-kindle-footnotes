@@ -843,7 +843,8 @@ def find_pairs(container):
                     one_way = None
                 if one_way is None:
                     if block is not None and not (in_heading or target_in_toc) and \
-                            in_running_text(a) and MARKER.fullmatch(ntext(a)):
+                            in_running_text(a) and (MARKER.fullmatch(ntext(a)) or (
+                                is_superscript(a) and label_kind(ntext(a)))):
                         other_citations.append((n, a, tgt[0], block, tgt[1]))
                     continue
                 block = one_way
@@ -1182,7 +1183,38 @@ def direct_note_links(container, tn, note, cites, refs, dry):
             label = marker_text(opener)
             if not (label_kind(label) or re.fullmatch(r'[A-Z]{1,3}', label)):
                 continue
-            if not WORD.search(ntext(note).replace(ntext(opener), '', 1)):
+            # the note holds more than its label: words besides the label (fresh text: tidy_note may just have
+            # moved the label into the opener), or an illustration outside the label and a short return link
+            backs = [x for x in note.iter('{%s}a' % XHTML_NS) if x is not opener and
+                     links_back(container, tn, x, refs) and len(norm(text_of(x))) <= 30]
+            def returns(el):
+                # the opening label, or a short return link that only other return links follow
+                if el is opener:
+                    return True
+                if not any(el is b for b in backs) or WORD.search(el.tail or ''):
+                    return False
+                after = False
+                for x in note.iter():
+                    if x is el:
+                        after = True
+                        continue
+                    if not after or el in x.iterancestors():
+                        continue
+                    if any(x is b for b in backs):
+                        if WORD.search(x.tail or ''):
+                            return False
+                        continue
+                    if any(b in x.iterancestors() for b in backs):
+                        continue
+                    if shows(x):
+                        return False
+                return not any(WORD.search(anc.tail or '') for anc in el.iterancestors()
+                               if anc is not note and note in anc.iterancestors())
+            squeeze = lambda el: re.sub(r'\s+', '', text_of(el))
+            if not WORD.search(squeeze(note).replace(squeeze(opener), '', 1)) and not any(
+                    isinstance(x.tag, str) and local(x) in CONTENT and not any(
+                        returns(p) for p in x.iterancestors() if p is not note)
+                    for x in note.iter()):
                 continue
             matching = [(name, ref) for name, ref in matching if
                         marker_text(ref) == label or (back[0] == name and back[1] in ref_ids(ref))]
@@ -1209,6 +1241,11 @@ def direct_note_links(container, tn, note, cites, refs, dry):
                 del anchor.attrib['name']
         changed = True
     return changed
+
+
+def label_core(label):
+    """A label without the brackets and punctuation around it ("[1]:" is "1"); inside punctuation stays ("1.5")."""
+    return re.sub(r'^[\s\[(]+|[\s\])\.:]+$', '', label)
 
 
 def marker_text(link):
@@ -1287,6 +1324,68 @@ def tidy_note(container, note, tn, cites, *, mark, dry=False, continuations=()):
     number = marker_text(a)
     kept = []
 
+    # 0. an empty link back at the start takes the printed number next to it, so the steps below see the note
+    # as if the book had put the number inside the link (again after step 2 removes an opening number heading)
+    def fill_opener():
+        """None when nothing was done, else True; "dry" when a dry run found work."""
+        link = opening_link(note)
+        if link is None or not links_back(container, tn, link, refs) or len(link) or text_of(link) \
+                or link.get('hidden') is not None:  # a number moved into a hidden link would disappear
+            return None
+        held = link.getnext()
+        if held is not None and not isinstance(held.tag, str):
+            held = None
+        # an element holding just the label, set apart from the note's words by a space, a block or the end
+        # (the end of an inline element is not an end when its tail goes on: "<cite>…<span>A</span></cite>lthough")
+        edge = held
+        while edge is not None and edge.getnext() is None and not edge.tail and edge.getparent() is not note \
+                and local(edge.getparent()) not in (NOT_PROSE - {'a'}) | PROSE_BLOCKS:
+            edge = edge.getparent()
+        nxt = edge.getnext() if edge is not None else None
+        apart = edge is not None and ((edge.tail or '')[:1].isspace() or not edge.tail and (
+            nxt is None or isinstance(nxt.tag, str) and local(nxt) in (NOT_PROSE - {'a'}) | {'br'}))
+        # the label of the citation this link returns to, then that of the first citation (as before); an
+        # image-only citation has none
+        back = resolve(container, tn, link.get('href'))
+        cited = next((r for m, r in cites if back in {(m, i) for i in ref_ids(r)}), a)
+        cores = []
+        for r in (cited, a):
+            core = label_core(text_of(r))
+            # (a thin space inside a citation, "1 234", is often left out of the printed label)
+            for c in (core, re.sub(r'\s+', '', core)):
+                if c and marker_text(r) and c not in cores:
+                    cores.append(c)
+        for core in cores:
+            # the printed label with its inner punctuation ("2.1" is not "21")
+            printed = re.match(r'\s*([\[(]?' + re.escape(core) + r'[\])]?[.:]?)(?=\s|$)', link.tail or '')
+            if printed:
+                if dry:
+                    return "dry"
+                link.text = printed.group(1)
+                link.tail = link.tail[printed.end():]
+                TEXT_CACHE.pop(link, None)
+                return True
+            if not (link.tail or '').strip() and held is not None and local(held) in INLINE_WRAPPERS | {'sup'} \
+                    and label_core(text_of(held)) == core and apart and not any(
+                        local(x) == 'a' or local(x) in CONTENT for x in held.iter() if isinstance(x.tag, str)):
+                # the printed number in its own element ("<sup>1</sup>") becomes the link's text, formatting kept
+                if dry:
+                    return "dry"
+                space, prev = link.tail or '', link.getprevious()
+                if prev is not None:
+                    prev.tail = (prev.tail or '') + space
+                else:
+                    link.getparent().text = (link.getparent().text or '') + space
+                link.tail, held.tail = held.tail, None
+                link.append(held)
+                TEXT_CACHE.pop(link, None)
+                return True
+        return None
+    filled = fill_opener()
+    if filled == "dry":
+        return True
+    changed = changed or bool(filled)
+
     # 1. short back links at the very end of the note, last first, until none is left
     while True:
         opener = opening_link(note)
@@ -1327,15 +1426,11 @@ def tidy_note(container, note, tn, cites, *, mark, dry=False, continuations=()):
         remove_keeping_tail(h)
         changed = True
     # 3. the note starts with its number as a link back
+    filled = fill_opener()
+    if filled == "dry":
+        return True
+    changed = changed or bool(filled)
     link = opening_link(note)
-    if number and link is not None and links_back(container, tn, link, refs) and not len(link) and not text_of(link):
-        printed = re.match(r'\s*([\[(]?' + re.escape(number) + r'[\])]?\.?)(?=\s|$)', link.tail or '')
-        if printed:
-            if dry:
-                return True
-            link.text = printed.group(1)
-            link.tail = link.tail[printed.end():]
-            changed = True
     if link is None or not links_back(container, tn, link, refs):
         if dry:
             return True

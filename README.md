@@ -31,7 +31,7 @@ It recognises these ways of writing footnotes:
 - **Definition lists.** Notes written as `<dl><dt>[1]</dt><dd>text</dd>…</dl>`, as in some technical books. In EPUB 3 and AZW3, a list is converted only when every `<dt>` in it is a note; each `<dt>` and the `<dd>` elements after it become one note. This also covers calibre's conversion of Word documents, which writes each footnote as a list of its own.
 - **calibre's FB2 conversion.** calibre converts FB2 notes to one-way links that carry the note text in a `title` attribute, with each note as a heading followed by paragraphs. The paragraphs are wrapped into the note. Such a link counts as a note only when its text is a superscript inside the link, which is how calibre writes FB2 links typed as notes (`type="note"`). Untyped FB2 notes may be missed, and untyped cross-references with superscript text inside the link may be mistaken for notes.
 
-Other ways of writing footnotes are not recognised, and unusual layouts can be misread. A note ending with a short link back to its reference can lose the linked words, even when they form part of a sentence. A note labelled `iv.` or `A.` loses its text if the entire text is a link back to its reference. A reference labelled `1.2` becomes `12`. The tests cover the shapes above, including real calibre conversions of FB2, Word, old MOBI, HTML and Markdown books.
+Other ways of writing footnotes are not recognised, and unusual layouts can be misread. The tests cover the shapes above, including real calibre conversions of FB2, Word, old MOBI, HTML and Markdown books.
 
 Some links are left alone:
 
@@ -39,6 +39,56 @@ Some links are left alone:
 - notes in table cells, and blocks that hold several recognised notes at once;
 - notes longer than 6,000 characters;
 - reciprocal marker links whose direction is ambiguous, and one-way links without a recognised note layout.
+
+## Known limitations
+
+Some layouts are known to be handled wrongly. They are rare, and none appeared in the books tested so far; each will be fixed once a book that hits it is reported. If you encounter one, please [open an issue](https://github.com/paskal/calibre-popup-footnotes/issues) with a small sample that shows the problem.
+
+In short: some note layouts can lose text, change a note's label or link back to the wrong reference, and a short link at the end of a note is removed even when its words belong to the sentence. Some notes are missed, particularly when they span several paragraphs or have several references. Ordinary sections can be mistaken for notes, and neighbouring text can be included in a note or left out of it.
+
+<details>
+<summary>The full list</summary>
+
+Note text or targets that can change:
+
+- A note ending with a short link back to its reference loses the linked words, even when they form part of a sentence (`My conclusion is <a href="#r">the opposite</a>.`).
+- A note labelled `iv`, `A` or `¹` (with or without a full stop) loses its text when the rest of the note is one link back to its reference.
+- A reference labelled `1.2` gets the label `12` in the note, and a heading `1.2` just before note 12 is folded into that note.
+- When a back link with an old `<a name>` is removed, the name can come back as an id that another element of the document already has.
+- A pre-formatted note that opens with an empty link back loses the spaces before its printed number.
+- Two headings holding the note's number, one after another (`<h2>1</h2><h3>1</h3>`), are both folded into the note.
+- In a definition-list note targeted at its `<dd>`, the reference points just after the note's number instead of at the note.
+- When a note has two references and its back link returns to the second, the number link inserted at the start of the note returns to the first.
+
+Notes that are not recognised:
+
+- A note label in the middle of a paragraph (`Source: <a href="#r">1</a> The original manuscript.`).
+- A note the book types (`role="doc-footnote"`) in a notes file that comes before the text citing it in reading order.
+- A note whose only link back ends a continuation paragraph.
+- A note cited both through its id and through an anchor or label at its start, or both through a declared note and its label.
+- A typed reference to a `<dd>` typed as the footnote.
+- A second `[1]` reference to a note when calibre's table of contents was built from the book's links.
+- A whole-file note whose text is only a number ("1945."), a whole-file note whose number and back link sit in separate paragraphs, and a whole-file note linked from a `<nav>` "Next" link as well.
+- A declared footnote inside a figure caption, and a titled one-way note cited from inside another whole-file note.
+- A note cited from a heading whose back link sits in a continuation paragraph is marked only on a second run.
+- An empty link back at the start of a note keeps the note's number outside it when the number touches the text (`<sup>1</sup>See`).
+- A note opening with more than 20 empty links before its number gets a second link back when the book is converted again.
+
+Text that can be taken for a note, or joined to one:
+
+- An untyped titled link with a superscript, pointing at an ordinary section (after calibre's FB2 conversion this looks exactly like a note).
+- Two notes in one block: two cited `<span>`s in one `<div>`, or a note written as text in a `<div>` followed by another in a child `<p>`.
+- A numbered section whose image, or an empty anchor before its figure, is a reference target with a link back; a section whose only link back sits in a `<nav>`.
+- A bibliography reference typed as `biblioref`, a headingless section typed as a chapter and reached by a whole-file link, two whole-file references to the rows of one table, and a file holding only links back.
+- An appendix after a heading note in the same file, a page-break anchor that cuts a heading note short, and an uncited numbered note after a phrase endnote when the file also has lettered notes.
+- A continuation paragraph opening with a superscript that is not a label (`<sup>14</sup>C`) ends a note; a superscript label written with an underline, hidden or holding an embedded image is misread.
+- A network-path link (`//publisher.example/n.html`) is treated as a link to the book's own `n.html`.
+
+Other:
+
+- If the saved EPUB output version in Preferences is 3, the plugin may upgrade a book to EPUB 3 even when you select EPUB 2 for that conversion.
+
+</details>
 
 ## Installation
 

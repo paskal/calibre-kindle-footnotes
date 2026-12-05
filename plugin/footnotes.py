@@ -17,6 +17,7 @@ A book with nothing left to mark is not touched at all.
 """
 import itertools
 import re
+import unicodedata
 from urllib.parse import quote, unquote
 
 EPUB_NS = 'http://www.idpf.org/2007/ops'
@@ -1108,16 +1109,29 @@ def trailing(link, note):
     return True
 
 
+def meaningful(text):
+    """Text holds a letter, a digit, a currency sign or a mathematical sign ("\u221e", "\u00b1", "\u00a3"), not only
+    punctuation, arrows or other decoration around a link."""
+    if WORD.search(text or ''):
+        return True
+    for ch in text or '':
+        o = ord(ch)
+        if unicodedata.category(ch) == 'Sc' or ch in '\u00ac\u00b1\u00d7\u00f7' or (
+                0x2200 <= o <= 0x22FF and ch not in '\u226a\u226b'):
+            return True
+    return False
+
+
 def only_holds(holder, link):
     """The holder contains the link and nothing else that shows."""
-    if WORD.search(holder.text or ''):
+    if meaningful(holder.text):
         return False
     for el in holder.iter():
         if el is holder or el is link or link in el.iterancestors():
             continue
-        if shows(el):
+        if shows(el) or meaningful(el.text if isinstance(el.tag, str) else '') or meaningful(el.tail):
             return False
-    return not WORD.search(link.tail or '')
+    return not meaningful(link.tail)
 
 
 def final_note(container, n, a, index):
@@ -1576,12 +1590,13 @@ def text_with_breaks(el):
     return ''.join(parts)
 
 
-def element_label(el):
+def element_label(el, raised=None):
     """The label held whole by the paragraph's first visible inline element: a superscript (letters included),
     a CSS-styled span or other formatting, or a destination anchor, even when it touches the prose
     ("<sup>2</sup>Text") or follows an empty anchor. None when the paragraph does not open that way."""
     node = el
     in_sup = False
+    sup_el = None
     while True:
         if (node.text or '').strip():
             if node is el:
@@ -1589,6 +1604,8 @@ def element_label(el):
             label = re.sub(r'\s+', '', text_of(node))
             core = re.sub(r'[\[\]().:]', '', label)
             if label_kind(label) and (in_sup or (core == core.lower() and not lone_letter(core))):
+                if raised is not None:
+                    raised.append(sup_el)
                 return label
             return None
         first = None
@@ -1602,6 +1619,8 @@ def element_label(el):
                     label = re.sub(r'\s+', '', text_of(node))
                     core = re.sub(r'[\[\]().:]', '', label)
                     if label_kind(label) and (in_sup or (core == core.lower() and not lone_letter(core))):
+                        if raised is not None:
+                            raised.append(sup_el)
                         return label
                     return None
                 continue
@@ -1611,6 +1630,8 @@ def element_label(el):
             return None
         if local(first) not in INLINE_WRAPPERS | {'sup'} and not (local(first) == 'a' and not first.get('href')):
             return None
+        if local(first) == 'sup' and sup_el is None:
+            sup_el = first
         in_sup = in_sup or local(first) == 'sup'
         node = first
 
@@ -1629,10 +1650,16 @@ def opens_with_label(el, kinds):
             return True
     if re.match(r'\s*[¹²³⁴⁵⁶⁷⁸⁹⁰]', text) and 'digit' in kinds:
         return True
-    label = element_label(el)
+    raised = []
+    label = element_label(el, raised)
     if label is None:
         return False
-    return label_kind(label) in kinds or bool(re.fullmatch(r'[*†‡]{1,3}', re.sub(r'[\[\]().:]', '', label)))
+    # a superscript that holds just the label opens a note whatever its kind: sub-points are written "(a)" or
+    # "a.", not raised ("<sup><i>n</i> + 1</sup>" is not a label)
+    whole_sup = bool(raised) and raised[0] is not None and re.sub(r'\s+', '', text_of(raised[0])) == label and \
+        not any(isinstance(x.tag, str) and local(x) in CONTENT for x in raised[0].iter())
+    return label_kind(label) in kinds or whole_sup or \
+        bool(re.fullmatch(r'[*†‡]{1,3}', re.sub(r'[\[\]().:]', '', label)))
 
 
 def section_label(el, text):

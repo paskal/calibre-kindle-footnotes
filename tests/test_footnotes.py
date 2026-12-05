@@ -848,6 +848,123 @@ class Footnotes(unittest.TestCase):
         _, _, dst = self.fix(docs)
         self.assertIn('href="text.html#r">1</a><p>', read_docs(dst)[0]['notes.html'])
 
+    def test_symbol_before_a_removed_back_link_is_kept(self):
+        docs = [('text.html', '<p>Body<sup><a id="r" href="notes.html#n">1</a></sup> text.</p>'),
+                ('notes.html', '<div id="n"><p>The area is</p><p>\u221e <a href="text.html#r">Back</a></p></div>')]
+        pairs, _, dst = self.fix(docs)
+        self.assertEqual(pairs, 1)
+        self.assertIn('\u221e', read_docs(dst)[0]['notes.html'])
+
+    def test_uncited_superscript_letter_note_ends_a_numbered_note(self):
+        from lxml import etree
+        docs = [('text.html', '<p>Body<a id="r" href="notes.html#n"><sup>1</sup></a> text.</p>'),
+                ('notes.html', '<h1>Notes</h1><p class="footnote" id="n"><a href="text.html#r">1</a> First.</p>'
+                               '<p class="footnote"><sup>a</sup> Editor\'s note.</p>')]
+        _, _, dst = self.fix(docs)
+        aside, = etree.fromstring(read_docs(dst)[0]['notes.html'].encode()).findall('.//{*}aside')
+        self.assertNotIn('Editor', footnotes.text_of(aside))
+
+    def test_declared_wrapper_around_several_notes_is_not_one_popup(self):
+        for wrapper in ('aside', 'div'):
+            with self.subTest(wrapper=wrapper):
+                docs = [('text.html', '<p>A<sup><a id="r1" href="notes.html#n1">1</a></sup> and '
+                                      'B<sup><a id="r2" href="notes.html#n2">2</a></sup>.</p>'),
+                        ('notes.html', '<%s xmlns:epub="http://www.idpf.org/2007/ops" epub:type="footnote">'
+                                       '<p id="n1"><a href="text.html#r1">1</a> One note.</p>'
+                                       '<p id="n2"><a href="text.html#r2">2</a> Two note.</p></%s>' % (wrapper, wrapper))]
+                pairs, _, _ = self.fix(docs)
+                self.assertEqual(pairs, 0)
+
+    def test_second_link_back_inside_a_note_does_not_merge_on_a_second_run(self):
+        docs = [('t.html', '<p>A<sup><a id="r1" href="#n">1</a></sup> and B<sup><a id="r2" href="#late">1</a></sup>.</p>'
+                           '<p id="n"><a href="#r1">1</a> First sentence. <a id="late" href="#r2">1</a> Last sentence.</p>')]
+        self.fix(docs)  # check_invariants: the second run changes nothing
+
+    def test_two_names_of_a_chapter_opening_do_not_make_it_a_note(self):
+        docs = [('text.html', '<p>A<sup><a id="r1" href="ch.html#p1">1</a></sup> b<sup><a id="r2" href="ch.html#old">2</a></sup>.</p>'),
+                ('ch.html', '<p id="p1"><a name="old"></a>Chapter opening. <a href="text.html#r1">Back</a> '
+                            '<a href="text.html#r2">Back</a></p><p>More chapter prose.</p>')]
+        pairs, _, _ = self.fix(docs, [('Start', 'text.html'), ('Chapter', 'ch.html')])
+        self.assertEqual(pairs, 0)
+
+    def test_anchor_after_an_image_only_note_is_another_note(self):
+        docs = [('text.html', '<p>A<sup><a id="r1" href="n.html#n1">1</a></sup> b<sup><a id="r2" href="n.html#n2">2</a></sup>.</p>'),
+                ('n.html', '<p id="n1"><a href="text.html#r1"><img src="a.png" alt=""/></a><img src="b.png" alt=""/><br/>'
+                           '<a id="n2"></a>The second note text. <a href="text.html#r2">Back</a></p>')]
+        pairs, _, _ = self.fix(docs)
+        self.assertEqual(pairs, 0)
+
+    def test_decoration_around_a_removed_back_link_goes_with_it(self):
+        for back in ('~~ <a href="text.html#r">Back</a>', '| <a href="text.html#r">Back to text</a> |',
+                     '\uffe9 <a href="text.html#r">Back</a>', '\uff1c\uff1c <a href="text.html#r">Back</a>',
+                     '\u226a <a href="text.html#r">Back</a>', '\u2b31 <a href="text.html#r">Back</a>'):
+            with self.subTest(back=back):
+                docs = [('text.html', '<p>Body<sup><a id="r" href="notes.html#n">1</a></sup> text.</p>'),
+                        ('notes.html', '<div id="n"><p>1 The note text is here.</p><p>%s</p></div>' % back)]
+                _, _, dst = self.fix(docs)
+                self.assertEqual(read_docs(dst)[0]['notes.html'].count('<p'), 1)
+
+    def test_underscore_blank_before_a_removed_back_link_is_kept(self):
+        docs = [('text.html', '<p>Body<sup><a id="r" href="notes.html#n">1</a></sup> text.</p>'),
+                ('notes.html', '<div id="n"><p>Please fill the blank below.</p><p>________ <a href="text.html#r">Back</a></p></div>')]
+        _, _, dst = self.fix(docs)
+        self.assertIn('________', read_docs(dst)[0]['notes.html'])
+
+    def test_role_typed_reference_after_its_note_is_stable(self):
+        docs = [('t.html', '<p>Body<a id="r1" href="#n"><sup>1</sup></a> text.</p><p id="n"><a href="#r1">1</a> The note text.</p>'
+                           '<p>Later prose again <a role="doc-noteref" href="#n">[1]</a> more words.</p>')]
+        self.fix(docs)  # check_invariants: the second run changes nothing
+
+    def test_typed_citation_after_its_note_in_the_same_file(self):
+        docs = [('t.html', '<p>A <a role="doc-noteref" href="#n">1</a> here.</p>'
+                           '<p role="doc-footnote" id="n">[<span id="label">1</span>] The note text.</p>'
+                           '<p>Later <a role="doc-noteref" href="#label">1</a> again.</p>')]
+        pairs, _, _ = self.fix(docs)
+        self.assertEqual(pairs, 1)
+        for second in ('<a role="doc-noteref" href="#old">1</a> text.</p>', '<a role="doc-noteref" href="#old">[1]</a> text.</p>',
+                       'text.</p><h2>Part<a role="doc-noteref" href="#old">1</a></h2>'):
+            with self.subTest(second=second):
+                docs = [('t.html', '<p>Body<sup><a id="r1" href="#n">1</a></sup> and ' + second +
+                                   '<p id="n"><a name="old" href="#r1">1</a> The note text.</p>')]
+                self.fix(docs)  # check_invariants: the second run changes nothing
+
+    def test_superscript_expression_does_not_end_a_note(self):
+        from lxml import etree
+        docs = [('text.html', '<p>Body<a id="r" href="notes.html#n"><sup>1</sup></a> text.</p>'),
+                ('notes.html', '<h1>Notes</h1><p class="footnote" id="n"><a href="text.html#r">1</a> First.</p>'
+                               '<p class="footnote">%s is the exponent in the second term.</p>')]
+        for sup in ('<sup><i>n</i> + 1</sup>', '<sup><i>n</i><img src="m.svg" alt="-1"/></sup>'):
+            with self.subTest(sup=sup):
+                _, _, dst = self.fix([docs[0], (docs[1][0], docs[1][1] % sup)])
+                aside, = etree.fromstring(read_docs(dst)[0]['notes.html'].encode()).findall('.//{*}aside')
+                self.assertIn('exponent', footnotes.text_of(aside))
+
+    def test_later_typed_citation_into_a_note_keeps_the_earlier_one(self):
+        docs = [('a.html', '<p>Text <a role="doc-noteref" href="notes.html#n">1</a> here.</p>'),
+                ('notes.html', '<aside role="doc-footnote" id="n"><p>The note text.</p><p id="p2">See also this.</p></aside>'),
+                ('b.html', '<p>Later <a role="doc-noteref" href="notes.html#p2">1</a> here.</p>')]
+        pairs, _, _ = self.fix(docs)
+        self.assertEqual(pairs, 1)
+
+    def test_typed_citation_with_words_does_not_supply_the_note_number(self):
+        for note in ('<h2>Notes</h2><p id="n"><a href="text.html#r">1</a> The note text.</p>',
+                     '<div id="n"><p>The note text.</p><p><a href="text.html#r">Back</a></p></div>'):
+            with self.subTest(note=note):
+                docs = [('text.html', '<p>See <a role="doc-noteref" href="n.html#n">see note</a> and '
+                                      'body<a id="r" href="n.html#n"><sup>1</sup></a>.</p>'), ('n.html', note)]
+                _, _, dst = self.fix(docs)
+                out = read_docs(dst)[0]
+                self.assertNotIn('fnref', out['text.html'])
+                if 'Notes' in note:
+                    self.assertIn('<h2>Notes</h2>', out['n.html'])
+                else:
+                    self.assertIn('<a href="text.html#r">1</a>', out['n.html'])
+
+    def test_citation_to_an_anchor_in_the_notes_first_paragraph_is_stable(self):
+        docs = [('t.html', '<p>Body<sup><a id="r" href="#n">1</a></sup> and <a role="doc-noteref" href="#old">1</a> text.</p>'
+                           '<div id="n"><p><a name="old" href="#r">1</a> First paragraph.</p><p>Second paragraph.</p></div>')]
+        self.fix(docs)  # check_invariants: the second run changes nothing
+
     def test_punctuated_printed_number_after_an_empty_backlink_is_linked(self):
         docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">1</a>.</p>'),
                 ('notes.html', '<p class="footnote" id="n"><a href="text.html#r"></a>1. First.</p>'

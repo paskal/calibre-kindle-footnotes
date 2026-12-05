@@ -3,7 +3,7 @@
 # The default name carries the version from plugin/__init__.py: dist/popup-footnotes-1.3.0.zip
 set -eu
 root=$(cd "$(dirname "$0")" && pwd)
-version=$(sed -n 's/^ *version = (\([0-9]*\), *\([0-9]*\), *\([0-9]*\)).*/\1.\2.\3/p' "$root/plugin/__init__.py")
+version=$(sed -n 's/^ *version = ( *\([0-9][0-9]*\) *, *\([0-9][0-9]*\) *, *\([0-9][0-9]*\) *,\{0,1\} *).*/\1.\2.\3/p' "$root/plugin/__init__.py")
 if [ -z "$version" ]; then
 	echo "no version found in plugin/__init__.py" >&2
 	exit 1
